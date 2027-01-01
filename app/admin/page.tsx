@@ -213,23 +213,46 @@ export default function AdminPage() {
   };
 
   const verificar = async (tok: string) => {
-    const pedido = pedidoDe(tok);
+    let pedido = pedidoDe(tok);
+    if (!pedidoVigente(pedido) || tokenActual.current !== tok) return false;
     if (controlVerify.current.enCurso()) {
-      if (controlVerify.current._token === tok) {
+      const mismaSesion =
+        controlVerify.current._token === tok &&
+        controlVerify.current._gen === pedido.gen;
+      if (mismaSesion) {
         controlVerify.current.adelantar();
         return false;
       }
-      // Otra cuenta o sesión: no descartar; re-verificar al terminar la actual.
+      // El token volvió, o cambió la generación: no reutilizar el verify anterior.
+      controlVerify.current.cancelarPendiente();
+      try { await controlVerify.current._promesa; } catch { /* la sesión anterior se ignora */ }
+      pedido = pedidoDe(tok);
+      if (!pedidoVigente(pedido) || tokenActual.current !== tok) return false;
+      if (
+        controlVerify.current.enCurso() &&
+        controlVerify.current._token === tok &&
+        controlVerify.current._gen === pedido.gen
+      ) {
+        return false;
+      }
     }
+    controlVerify.current._gen = pedido.gen;
     const r = await adminGet(urlAdmin('/admin/api/verify'), tok, {
       control: controlVerify.current,
+      gen: pedido.gen,
       onProgreso: (p) => {
         if (!pedidoVigente(pedido) || !puedeAplicarRespuesta(tok, tokenActual.current)) return;
         setProgreso(p);
         if (p.fase === 'espera' && p.vista) setPanelErr(p.vista);
       },
     });
-    if (!pedidoVigente(pedido) || !puedeAplicarRespuesta(tok, tokenActual.current)) return false;
+    if (!pedidoVigente(pedido) || !puedeAplicarRespuesta(tok, tokenActual.current)) {
+      const actual = tokenActual.current;
+      if (actual && verifyTok.current !== actual && !controlVerify.current.enCurso()) {
+        void verificar(actual);
+      }
+      return false;
+    }
     setProgreso(null);
     if (r.ok) {
       setDenied(false);
@@ -260,6 +283,7 @@ export default function AdminPage() {
     }
     const r = await adminGet<PanelData>(urlAdmin(`/admin/api?cupos=${n}`), tok, {
       control: controlPanel.current,
+      gen: pedido.gen,
       onProgreso: (p) => {
         if (!pedidoVigente(pedido) || !puedeAplicarRespuesta(tok, tokenActual.current)) return;
         setProgreso(p);

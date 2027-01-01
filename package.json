@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --conditions=react-server --import tsx --test tests/mp/*.test.ts tests/admin/*.test.ts"
+    "test": "node --conditions=react-server --import tsx --test tests/mp/*.test.ts tests/admin/*.test.ts && node --experimental-test-module-mocks --import tsx --test tests/admin/component/*.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.39.7",
@@ -17,9 +17,13 @@
     "server-only": "^0.0.1"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^20",
     "@types/react": "^18",
     "@types/react-dom": "^18",
+    "jsdom": "^31.3.0",
     "tsx": "^4.23.15",
     "typescript": "^5"
   }

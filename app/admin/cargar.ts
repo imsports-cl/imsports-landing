@@ -43,6 +43,7 @@ export function crearControlCarga(): ControlCarga & {
   _promesa: Promise<CargaResult<any>> | null;
   _pendiente: (() => Promise<CargaResult<any>>) | null;
   _token: string | null;
+  _gen: number | null;
 } {
   const c = {
     _ocupado: false,
@@ -52,6 +53,7 @@ export function crearControlCarga(): ControlCarga & {
     _promesa: null as Promise<CargaResult<any>> | null,
     _pendiente: null as (() => Promise<CargaResult<any>>) | null,
     _token: null as string | null,
+    _gen: null as number | null,
     adelantar() { c._adelantar?.(); },
     enCurso() { return c._ocupado; },
     cancelarPendiente() {
@@ -132,17 +134,24 @@ export async function adminGet<T = any>(
     now?: () => number;
     onProgreso?: (p: ProgresoCarga) => void;
     control?: ReturnType<typeof crearControlCarga>;
+    gen?: number;
   },
 ): Promise<CargaResult<T>> {
   const control = opts?.control;
   const correr = () => ejecutarGet<T>(url, token, opts);
   if (control) {
-    if (control._promesa && control._token && control._token !== token) {
+    const gen = opts?.gen;
+    const otraSesion = Boolean(control._promesa) && (
+      (control._token != null && control._token !== token)
+      || (gen != null && control._gen != null && control._gen !== gen)
+    );
+    if (otraSesion) {
       control.cancelarPendiente();
       try { await control._promesa; } catch { /* la sesión anterior se ignora */ }
     }
     control._cancelado = false;
     control._token = token;
+    if (gen != null) control._gen = gen;
     return pedirCargaFresca(control, correr);
   }
   return correr();
