@@ -1,0 +1,105 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  debeReintentar,
+  esperaReintentoMs,
+  parseRetryAfterMs,
+  MAX_REINTENTOS_GET,
+  TOPE_RETRY_AFTER_MS,
+} from '../../lib/admin/errores';
+import { adminGet } from '../../app/admin/cargar';
+
+function hdrs(map: Record<string, string>) {
+  return { get: (n: string) => map[n] ?? map[n.toLowerCase()] ?? null };
+}
+
+test('POST nunca se reintenta, tampoco news_create', () => {
+  assert.equal(debeReintentar({ method: 'POST', status: 503, intento: 0 }), false);
+  assert.equal(debeReintentar({ method: 'POST', status: 500, code: 'server_error', intento: 0 }), false);
+  assert.equal(debeReintentar({ method: 'POST', status: null, networkError: true, intento: 0 }), false);
+});
+
+test('GET no reintenta 401 ni admin_forbidden', () => {
+  assert.equal(debeReintentar({ method: 'GET', status: 401, code: 'unauthenticated', intento: 0 }), false);
+  assert.equal(debeReintentar({ method: 'GET', status: 401, intento: 0 }), false);
+  assert.equal(debeReintentar({ method: 'GET', status: 403, code: 'admin_forbidden', intento: 0 }), false);
+});
+
+test('GET reintenta 500/503, red y 403 de Vercel, máximo 2 veces', () => {
+  assert.equal(MAX_REINTENTOS_GET, 2);
+  assert.equal(debeReintentar({ method: 'GET', status: 503, code: 'auth_unavailable', intento: 0 }), true);
+  assert.equal(debeReintentar({ method: 'GET', status: 500, code: 'db_timeout', intento: 1 }), true);
+  assert.equal(debeReintentar({ method: 'GET', status: 500, code: 'db_timeout', intento: 2 }), false);
+  assert.equal(debeReintentar({ method: 'GET', status: null, networkError: true, intento: 0 }), true);
+  assert.equal(
+    debeReintentar({
+      method: 'GET',
+      status: 403,
+      headers: hdrs({ 'Retry-After': '30', 'x-vercel-mitigated': '1' }),
+      intento: 0,
+    }),
+    true,
+  );
+});
+
+test('espera ~5 s y ~15 s con jitter; Retry-After se respeta con tope 30 s', () => {
+  const r0 = esperaReintentoMs(0, null, () => 0);
+  const r0b = esperaReintentoMs(0, null, () => 0.999);
+  assert.ok(r0 >= 5000 && r0 < 6000);
+  assert.ok(r0b >= 5000 && r0b < 6000);
+  const r1 = esperaReintentoMs(1, null, () => 0);
+  const r1b = esperaReintentoMs(1, null, () => 0.999);
+  assert.ok(r1 >= 15000 && r1 < 17000);
+  assert.ok(r1b >= 15000 && r1b < 17000);
+
+  assert.equal(esperaReintentoMs(0, 12_000, () => 0), 12_000);
+  assert.equal(esperaReintentoMs(0, 90_000, () => 0), TOPE_RETRY_AFTER_MS);
+  assert.equal(parseRetryAfterMs('30'), 30_000);
+  assert.equal(parseRetryAfterMs('90'), 90_000);
+});
+
+test('adminGet reintenta GET 503 dos veces y respeta Retry-After', async () => {
+  const calls: number[] = [];
+  const sleeps: number[] = [];
+  let n = 0;
+  const fetchImpl = (async () => {
+    n += 1;
+    calls.push(n);
+    return new Response(JSON.stringify({ code: 'auth_unavailable' }), {
+      status: 503,
+      headers: { 'Retry-After': '7', 'Content-Type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+
+  const r = await adminGet('/admin/api/verify', 'tok', {
+    fetchImpl,
+    sleepImpl: async (ms) => { sleeps.push(ms); },
+    random: () => 0,
+  });
+  assert.equal(r.ok, false);
+  assert.equal(calls.length, 3); // intento + 2 reintentos
+  assert.deepEqual(sleeps, [7000, 7000]);
+});
+
+test('adminGet no reintenta 401 ni admin_forbidden', async () => {
+  for (const [status, code] of [[401, 'unauthenticated'], [403, 'admin_forbidden']] as const) {
+    let n = 0;
+    const fetchImpl = (async () => {
+      n += 1;
+      return new Response(JSON.stringify({ code }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+    const r = await adminGet('/admin/api', 'tok', {
+      fetchImpl,
+      sleepImpl: async () => { throw new Error('no debió esperar'); },
+    });
+    assert.equal(r.ok, false);
+    assert.equal(n, 1);
+  }
+});
+
+test('adminGet no reintenta un POST (el helper de GET no se usa; la política lo niega)', () => {
+  assert.equal(debeReintentar({ method: 'POST', status: 502, intento: 0 }), false);
+});

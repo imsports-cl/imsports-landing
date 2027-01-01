@@ -5,6 +5,14 @@
  * (trigger tr_news_notify) — el panel solo crea la fila.
  */
 import { useEffect, useState } from 'react';
+import { adminGet, urlAdmin } from './cargar';
+import {
+  MSG_LIMITE,
+  MSG_PUBLICAR,
+  MSG_RELOGIN,
+  MSG_TEMPORAL,
+  type VistaError,
+} from '../../lib/admin/errores';
 
 const S = {
   bg: '#0A0A0A', card: '#161616', border: '#2A2A2A',
@@ -33,16 +41,28 @@ const btn = (primary = false): React.CSSProperties => ({
 });
 const fecha = (iso: string) => new Date(iso).toLocaleString('es-CL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
-export default function Novedades({ token }: { token: string }) {
+export default function Novedades({ token, onForbidden }: { token: string; onForbidden?: () => void }) {
   const [noticias, setNoticias] = useState<Noticia[] | null>(null);
   const [ausp, setAusp] = useState<Auspiciador[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [n, setN] = useState({ title: '', body: '', image_url: '', link_url: '', link_label: '', pinned: false, notify: true });
   const [a, setA] = useState({ name: '', tagline: '', logo_url: '', link_url: '', sort_order: 0, starts_at: '', ends_at: '' });
+  const [cargaErr, setCargaErr] = useState<VistaError | null>(null);
+  const [avisoPublicar, setAvisoPublicar] = useState('');
 
   const cargar = async () => {
-    const r = await fetch('/admin/api/novedades', { headers: { Authorization: `Bearer ${token}` } });
-    if (r.ok) { const j = await r.json(); setNoticias(j.noticias); setAusp(j.auspiciadores); }
+    const r = await adminGet<{ noticias: Noticia[]; auspiciadores: Auspiciador[] }>(
+      urlAdmin('/admin/api/novedades'),
+      token,
+    );
+    if (r.ok && r.data) {
+      setNoticias(r.data.noticias);
+      setAusp(r.data.auspiciadores);
+      setCargaErr(null);
+      return;
+    }
+    if (r.vista.kind === 'forbidden') { onForbidden?.(); return; }
+    setCargaErr(r.vista);
   };
   useEffect(() => { cargar(); /* eslint-disable-next-line */ }, [token]);
 
@@ -50,14 +70,32 @@ export default function Novedades({ token }: { token: string }) {
     if (confirmar && !window.confirm(confirmar)) return false;
     setBusy(clave);
     try {
+      // POST: un solo intento. news_create nunca se reintenta (manda push a todos).
       const r = await fetch('/admin/api/novedades', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!r.ok) { alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción'); return false; }
+      if (!r.ok) {
+        if (payload.action === 'news_create') {
+          setAvisoPublicar(MSG_PUBLICAR);
+          await cargar();
+          return false;
+        }
+        alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción');
+        return false;
+      }
+      setAvisoPublicar('');
       await cargar();
       return true;
+    } catch {
+      if (payload.action === 'news_create') {
+        setAvisoPublicar(MSG_PUBLICAR);
+        await cargar();
+        return false;
+      }
+      alert('No se pudo completar la acción');
+      return false;
     } finally { setBusy(null); }
   };
 
@@ -80,8 +118,28 @@ export default function Novedades({ token }: { token: string }) {
 
   const box: React.CSSProperties = { background: S.card, border: `1px solid ${S.border}`, borderRadius: 14, padding: 18, marginBottom: 18 };
 
+  const textoCarga = cargaErr?.kind === 'rate_limited' ? MSG_LIMITE
+    : cargaErr?.kind === 'unauthenticated' ? MSG_RELOGIN
+    : MSG_TEMPORAL;
+
   return (
     <>
+      {cargaErr && (
+        <section style={{ ...box, textAlign: 'center' }}>
+          <p style={{ margin: '0 0 14px' }}>{textoCarga}</p>
+          <button
+            onClick={() => cargar()}
+            style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: 'pointer' }}
+          >
+            Reintentar
+          </button>
+        </section>
+      )}
+      {avisoPublicar && (
+        <section style={{ ...box, borderColor: '#B7791F', background: 'rgba(183,121,31,0.08)' }}>
+          <p style={{ margin: 0, color: '#F6C453', fontSize: 14 }}>{avisoPublicar}</p>
+        </section>
+      )}
       <section style={box}>
         <h3 style={{ margin: '0 0 6px', fontSize: 16 }}>📣 Nueva noticia</h3>
         <p style={{ color: S.dim, fontSize: 13, margin: '0 0 12px' }}>

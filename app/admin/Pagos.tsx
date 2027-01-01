@@ -9,6 +9,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { CONFIRMACION_MARCAR_PAGADO, textoFechasPendientes } from '../../lib/cierre/fechas';
 import { DIAS_VENTANA, horaClt } from '../../lib/mp/tiempo';
+import { adminGet, urlAdmin } from './cargar';
+import { MSG_LIMITE, MSG_TEMPORAL } from '../../lib/admin/errores';
 
 const S = {
   card: '#161616', border: '#2A2A2A', accent: '#00E676', text: '#FFFFFF', dim: '#9A9A9A', red: '#FF8A8A', warn: '#F6C453',
@@ -91,21 +93,20 @@ export default function Pagos({ token }: { token: string }) {
     const mio = ++reqId.current;
     setErr(null);
     try {
-      const r = await fetch(`/admin/api/pagos${id ? `?match_id=${encodeURIComponent(id)}` : ''}`, {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: 'no-store',
-      });
-      const j = await r.json().catch(() => ({}));
+      const r = await adminGet<Datos>(
+        urlAdmin(`/admin/api/pagos${id ? `?match_id=${encodeURIComponent(id)}` : ''}`),
+        token,
+      );
       if (mio !== reqId.current) return;
-      if (!r.ok) {
-        setErr(j.error || `No se pudieron cargar los pagos (${r.status})`);
+      if (!r.ok || !r.data) {
+        setErr(r.vista.kind === 'rate_limited' ? MSG_LIMITE : MSG_TEMPORAL);
         setMensajeStale(true);
         return;
       }
-      setD(j);
+      setD(r.data);
       setMensajeStale(false);
       setCopiado(false);
-      if (!id) setMatchId(j.partido.id);
+      if (!id) setMatchId(r.data.partido.id);
     } catch {
       if (mio !== reqId.current) return;
       setErr('No se pudo conectar con el servidor. Revisa tu conexión e intenta de nuevo.');

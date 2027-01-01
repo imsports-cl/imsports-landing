@@ -10,10 +10,8 @@
  * Todo lo que escribe usa el cliente service-role (solo corre en el server).
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
 import { supabase as service } from '../../../../lib/supabase';
-
-const ADMINS = ['bmadain@gmail.com', 'pablo.ibanezd@gmail.com'];
+import { requireAdmin, respuestaErrorDb } from '../../../../lib/admin/require-admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,24 +22,10 @@ const TABLA_POR_KIND: Record<string, string> = {
   photo_comment: 'photo_comments',
 };
 
-async function requireAdmin(req: NextRequest) {
-  const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!token) return { deny: NextResponse.json({ error: 'sin token' }, { status: 401 }) };
-
-  const anon = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-  );
-  const { data: { user }, error } = await anon.auth.getUser(token);
-  if (error || !user?.email || !ADMINS.includes(user.email.toLowerCase())) {
-    return { deny: NextResponse.json({ error: 'sin acceso' }, { status: 403 }) };
-  }
-  return { user };
-}
-
 export async function GET(req: NextRequest) {
-  const { deny, user } = await requireAdmin(req);
-  if (deny) return deny;
+  const auth = await requireAdmin(req);
+  if (auth.deny) return auth.deny;
+  const user = auth.user;
 
   const { data: denuncias, error: e1 } = await service
     .from('content_reports')
@@ -54,14 +38,14 @@ export async function GET(req: NextRequest) {
     .eq('status', 'pending')
     .order('created_at', { ascending: false })
     .limit(200);
-  if (e1) return NextResponse.json({ error: e1.message }, { status: 500 });
+  if (e1) return respuestaErrorDb(e1);
 
   const { data: suspendidos, error: e2 } = await service
     .from('users')
     .select('id, display_name, email, suspended_at, suspended_reason')
     .not('suspended_at', 'is', null)
     .order('suspended_at', { ascending: false });
-  if (e2) return NextResponse.json({ error: e2.message }, { status: 500 });
+  if (e2) return respuestaErrorDb(e2);
 
   return NextResponse.json({
     denuncias: denuncias ?? [],
@@ -71,8 +55,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const { deny, user } = await requireAdmin(req);
-  if (deny) return deny;
+  const auth = await requireAdmin(req);
+  if (auth.deny) return auth.deny;
+  const user = auth.user;
 
   const body = await req.json().catch(() => ({}));
   const { action, reportId, userId, motivo, kind, targetId } = body as Record<string, string>;

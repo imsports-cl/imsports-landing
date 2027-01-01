@@ -11,6 +11,16 @@ import Pagos from './Pagos';
 import { CONFIRMACION_MARCAR_PAGADO, textoFechasPendientes } from '../../lib/cierre/fechas';
 import { copiaReglasAdmin, type Fragmento } from './copia-reglas';
 import { createClient, type Session } from '@supabase/supabase-js';
+import { adminGet, urlAdmin } from './cargar';
+import {
+  MSG_LIMITE,
+  MSG_RELOGIN,
+  MSG_SIN_ACCESO,
+  MSG_TEMPORAL,
+  pestanaDesdeQuery,
+  pestanaNecesitaPanelPesado,
+  type VistaError,
+} from '../../lib/admin/errores';
 
 const supa = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://whxufmuakpmuyiatfttr.supabase.co',
@@ -98,6 +108,33 @@ const S = {
   accent: '#00E676', text: '#FFFFFF', dim: '#9A9A9A',
 };
 
+function ErrorPanel({
+  vista, box, onRetry, onRelogin,
+}: {
+  vista: VistaError;
+  box: React.CSSProperties;
+  onRetry: () => void;
+  onRelogin: () => void;
+}) {
+  const texto = vista.kind === 'rate_limited' ? MSG_LIMITE
+    : vista.kind === 'unauthenticated' ? MSG_RELOGIN
+    : MSG_TEMPORAL;
+  return (
+    <div style={{ ...box, maxWidth: 460, margin: '40px auto', textAlign: 'center' }}>
+      <p style={{ margin: '0 0 16px' }}>{texto}</p>
+      {vista.kind === 'unauthenticated' ? (
+        <button onClick={onRelogin} style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: 'pointer' }}>
+          Iniciar sesión
+        </button>
+      ) : (
+        <button onClick={onRetry} style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: 'pointer' }}>
+          Reintentar
+        </button>
+      )}
+    </div>
+  );
+}
+
 export default function AdminPage() {
   const [session, setSession] = useState<Session | null>(null);
   const [ready, setReady] = useState(false);
@@ -106,6 +143,9 @@ export default function AdminPage() {
   const [loginErr, setLoginErr] = useState('');
   const [data, setData] = useState<PanelData | null>(null);
   const [denied, setDenied] = useState(false);
+  const [authOk, setAuthOk] = useState(false);
+  const [panelErr, setPanelErr] = useState<VistaError | null>(null);
+  const [tabReady, setTabReady] = useState(false);
   const [tab, setTab] = useState<'titulares' | 'pagos' | 'ranking' | 'registrados' | 'moderacion' | 'novedades'>('titulares');
   const [mod, setMod] = useState<ModData | null>(null);
   const [ocupado, setOcupado] = useState<string | null>(null);
@@ -124,17 +164,73 @@ export default function AdminPage() {
     return () => sub.subscription.unsubscribe();
   }, []);
 
+  useEffect(() => {
+    setTab(pestanaDesdeQuery(new URLSearchParams(window.location.search).get('tab')));
+    setTabReady(true);
+  }, []);
+
+  const irA = (t: typeof tab) => {
+    setPanelErr(null);
+    setTab(t);
+    const u = new URL(window.location.href);
+    if (t === 'titulares') u.searchParams.delete('tab');
+    else u.searchParams.set('tab', t);
+    window.history.replaceState(null, '', `${u.pathname}${u.search}${u.hash}`);
+  };
+
+  const aplicarFallo = (vista: VistaError) => {
+    if (vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); setPanelErr(null); return; }
+    setDenied(false);
+    setPanelErr(vista);
+  };
+
+  const verificar = async (tok: string) => {
+    const r = await adminGet(urlAdmin('/admin/api/verify'), tok);
+    if (r.ok) {
+      setDenied(false);
+      setAuthOk(true);
+      setPanelErr(null);
+      return true;
+    }
+    setAuthOk(false);
+    aplicarFallo(r.vista);
+    return false;
+  };
+
   const cargar = async (tok: string, n = cupos) => {
-    const r = await fetch(`/admin/api?cupos=${n}`, { headers: { Authorization: `Bearer ${tok}` } });
-    if (r.status === 403) { setDenied(true); return; }
-    if (!r.ok) { setDenied(true); return; }
-    setData(await r.json());
+    const r = await adminGet<PanelData>(urlAdmin(`/admin/api?cupos=${n}`), tok);
+    if (r.ok && r.data) {
+      setData(r.data);
+      setPanelErr(null);
+      setDenied(false);
+      return;
+    }
+    if (r.vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); setData(null); return; }
+    setData(null);
+    setPanelErr(r.vista);
   };
 
   useEffect(() => {
-    if (!session) { setData(null); setDenied(false); return; }
-    cargar(session.access_token).catch(() => setDenied(true));
-  }, [session, cupos]);
+    if (!session) {
+      setData(null); setDenied(false); setAuthOk(false); setPanelErr(null);
+      return;
+    }
+    if (!tabReady) return;
+    let cancel = false;
+    (async () => {
+      await verificar(session.access_token);
+      if (cancel) return;
+    })();
+    return () => { cancel = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, tabReady]);
+
+  useEffect(() => {
+    if (!session || !authOk || !tabReady) return;
+    if (!pestanaNecesitaPanelPesado(tab)) return;
+    cargar(session.access_token).catch(() => setPanelErr({ kind: 'temporary' }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, cupos, authOk, session, tabReady]);
 
   /** Cupos asegurados (agregar/quitar/restaurar) y sanciones (sancionar/quitar_sancion) */
   const mutarCupo = async (accion: string, user_id: string, hasta?: string, reason?: string) => {
@@ -199,10 +295,12 @@ export default function AdminPage() {
   // Moderación: se carga aparte, solo al abrir la pestaña.
   const cargarModeracion = async () => {
     if (!session) return;
-    const r = await fetch('/admin/api/moderacion', { headers: { Authorization: `Bearer ${session.access_token}` } });
-    if (r.ok) setMod(await r.json());
+    const r = await adminGet<ModData>(urlAdmin('/admin/api/moderacion'), session.access_token);
+    if (r.ok && r.data) { setMod(r.data); setPanelErr(null); }
+    else if (r.vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); }
+    else setPanelErr(r.vista);
   };
-  useEffect(() => { if (tab === 'moderacion') cargarModeracion(); /* eslint-disable-next-line */ }, [tab, session]);
+  useEffect(() => { if (tab === 'moderacion' && authOk) cargarModeracion(); /* eslint-disable-next-line */ }, [tab, session, authOk]);
 
   const accionMod = async (payload: Record<string, unknown>, clave: string, confirmar?: string) => {
     if (!session) return;
@@ -276,15 +374,22 @@ export default function AdminPage() {
         ) : denied ? (
           <div style={{ ...box, maxWidth: 420, margin: '60px auto', textAlign: 'center' }}>
             <p style={{ fontSize: 40, margin: '0 0 10px' }}>🔒</p>
-            <p>Tu cuenta ({session.user.email}) no tiene acceso a este panel.</p>
+            <p>{MSG_SIN_ACCESO(session.user.email || '')}</p>
           </div>
-        ) : !data ? (
+        ) : !authOk && panelErr ? (
+          <ErrorPanel
+            vista={panelErr}
+            box={box}
+            onRetry={() => session && verificar(session.access_token)}
+            onRelogin={() => supa.auth.signOut()}
+          />
+        ) : !authOk ? (
           <p style={{ color: S.dim, textAlign: 'center', marginTop: 60 }}>Cargando…</p>
         ) : (
           <>
             <nav style={{ display: 'flex', gap: 8, marginBottom: 18, flexWrap: 'wrap' }}>
               {(['titulares', 'pagos', 'ranking', 'registrados', 'moderacion', 'novedades'] as const).map((t) => (
-                <button key={t} onClick={() => setTab(t)}
+                <button key={t} onClick={() => irA(t)}
                   style={{ padding: '8px 16px', borderRadius: 100, border: `1px solid ${tab === t ? S.accent : S.border}`, background: tab === t ? 'rgba(0,230,118,0.12)' : 'transparent', color: tab === t ? S.accent : S.dim, fontWeight: 700, cursor: 'pointer' }}>
                   {t === 'titulares'
                     ? `🎯 Titulares`
@@ -293,7 +398,7 @@ export default function AdminPage() {
                     : t === 'ranking'
                     ? `⚽ Últimas 12 por confirmación`
                     : t === 'registrados'
-                    ? `👥 Registrados (${data.registrados.length})`
+                    ? `👥 Registrados${data ? ` (${data.registrados.length})` : ''}`
                     : t === 'novedades'
                     ? `📣 Novedades`
                     : `🛡️ Moderación${mod?.denuncias.length ? ` (${mod.denuncias.length})` : ''}`}
@@ -301,7 +406,20 @@ export default function AdminPage() {
               ))}
             </nav>
 
-            {tab === 'titulares' && data.lineup && (() => {
+            {panelErr && pestanaNecesitaPanelPesado(tab) && !data && (
+              <ErrorPanel
+                vista={panelErr}
+                box={box}
+                onRetry={() => session && cargar(session.access_token)}
+                onRelogin={() => supa.auth.signOut()}
+              />
+            )}
+
+            {tab === 'titulares' && !data && !panelErr && (
+              <p style={{ color: S.dim, textAlign: 'center', marginTop: 40 }}>Cargando…</p>
+            )}
+
+            {tab === 'titulares' && data?.lineup && (() => {
               const L = data.lineup;
               const reglas = copiaReglasAdmin(Boolean(data.sancion_hasta_pagar));
               const titulares = L.jugadores.filter((j) => j.titular);
@@ -651,7 +769,11 @@ export default function AdminPage() {
               );
             })()}
 
-            {tab === 'ranking' && (
+            {tab === 'ranking' && !data && !panelErr && (
+              <p style={{ color: S.dim, textAlign: 'center', marginTop: 40 }}>Cargando…</p>
+            )}
+
+            {tab === 'ranking' && data && (
               <section style={box}>
                 <p style={{ color: S.dim, fontSize: 13, marginTop: 0 }}>
                   Fechas: {data.fechas[data.fechas.length - 1]} → {data.fechas[0]} · ordenado por confirmaciones
@@ -692,7 +814,11 @@ export default function AdminPage() {
               </section>
             )}
 
-            {tab === 'registrados' && (
+            {tab === 'registrados' && !data && !panelErr && (
+              <p style={{ color: S.dim, textAlign: 'center', marginTop: 40 }}>Cargando…</p>
+            )}
+
+            {tab === 'registrados' && data && (
               <section style={box}>
                 <div style={{ overflowX: 'auto' }}>
                   <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -715,11 +841,25 @@ export default function AdminPage() {
               </section>
             )}
 
-            {tab === 'novedades' && session && <Novedades token={session.access_token} />}
+            {tab === 'novedades' && session && (
+              <Novedades
+                token={session.access_token}
+                onForbidden={() => { setDenied(true); setAuthOk(false); }}
+              />
+            )}
 
             {tab === 'pagos' && session && <Pagos token={session.access_token} />}
 
-            {tab === 'moderacion' && (
+            {tab === 'moderacion' && panelErr && !mod && (
+              <ErrorPanel
+                vista={panelErr}
+                box={box}
+                onRetry={() => cargarModeracion()}
+                onRelogin={() => supa.auth.signOut()}
+              />
+            )}
+
+            {tab === 'moderacion' && !panelErr && (
               <section style={box}>
                 <p style={{ color: S.dim, fontSize: 13, marginTop: 0 }}>
                   Denuncias de los jugadores y cuentas suspendidas. Suspender no borra nada:

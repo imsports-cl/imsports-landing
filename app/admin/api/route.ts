@@ -10,35 +10,18 @@
  * POST {accion} → gestiona cupos asegurados (guaranteed_spots)
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
 import { sancionHastaPagarActiva } from '../../../lib/mp/deudas';
 import { supabase as service } from '../../../lib/supabase';
-
-// Barham + Pablo Ibáñez (Spid). Para agregar admins: sumar email y redeploy.
-const ADMINS = ['bmadain@gmail.com', 'pablo.ibanezd@gmail.com'];
-
-const ANON_KEY =
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndoeHVmbXVha3BtdXlpYXRmdHRyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ1NDgxOTEsImV4cCI6MjA5MDEyNDE5MX0.TB5FXT570-RyM8rW56Gsxj92LoXOhs_DtypZiZP1xiY';
+import { requireAdmin, respuestaErrorDb, simularFalloPreview } from '../../../lib/admin/require-admin';
 
 export const dynamic = 'force-dynamic';
 
-/** Verifica el JWT y que el email esté en la allowlist. */
-async function requireAdmin(req: NextRequest) {
-  const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!token) return { error: NextResponse.json({ error: 'sin token' }, { status: 401 }) };
-
-  const anon = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, ANON_KEY);
-  const { data: { user }, error } = await anon.auth.getUser(token);
-  if (error || !user?.email || !ADMINS.includes(user.email.toLowerCase())) {
-    return { error: NextResponse.json({ error: 'sin acceso' }, { status: 403 }) };
-  }
-  return { user };
-}
-
 export async function GET(req: NextRequest) {
+  const sim = simularFalloPreview(req);
+  if (sim) return sim;
+
   const auth = await requireAdmin(req);
-  if (auth.error) return auth.error;
+  if (auth.deny) return auth.deny;
 
   const cupos = Number(req.nextUrl.searchParams.get('cupos') || 12);
 
@@ -48,14 +31,18 @@ export async function GET(req: NextRequest) {
     service.rpc('admin_lineup_members'),
   ]);
 
-  if (panel.error) return NextResponse.json({ error: panel.error.message }, { status: 500 });
-  if (lineup.error) return NextResponse.json({ error: lineup.error.message }, { status: 500 });
+  if (panel.error) return respuestaErrorDb(panel.error);
+  if (lineup.error) return respuestaErrorDb(lineup.error);
+  if (miembros.error) return respuestaErrorDb(miembros.error);
 
   // Los que se bajaron (declined): no son banca ni aseguran cupo
   const matchId = (lineup.data as any)?.match?.id;
-  const bajados = matchId
-    ? (await service.rpc('admin_lineup_bajados', { p_match_id: matchId })).data || []
-    : [];
+  let bajados: unknown[] = [];
+  if (matchId) {
+    const baj = await service.rpc('admin_lineup_bajados', { p_match_id: matchId });
+    if (baj.error) return respuestaErrorDb(baj.error);
+    bajados = baj.data || [];
+  }
 
   return NextResponse.json({
     ...panel.data,
@@ -67,7 +54,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   const auth = await requireAdmin(req);
-  if (auth.error) return auth.error;
+  if (auth.deny) return auth.deny;
 
   const body = await req.json().catch(() => ({}));
   const { accion, user_id, hasta, reason, match_id, sancionar } = body as {
@@ -84,7 +71,7 @@ export async function POST(req: NextRequest) {
       p_match_id: match_id, p_user_id: user_id,
       p_sancionar: sancionar === undefined ? null : sancionar,
     });
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return respuestaErrorDb(error);
     return NextResponse.json(data);
   }
 
@@ -93,14 +80,14 @@ export async function POST(req: NextRequest) {
     const { error } = await service.from('match_confirmations')
       .update({ status: 'confirmed', is_starter: null, bench_order: null })
       .eq('match_id', match_id).eq('user_id', user_id);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return respuestaErrorDb(error);
     return NextResponse.json({ ok: true });
   }
 
   // Grupo del partido vigente (mismo criterio que admin_lineup)
   const { data: grupo } = await service
     .from('groups').select('id').order('member_count', { ascending: false }).limit(1).single();
-  if (!grupo) return NextResponse.json({ error: 'sin grupo' }, { status: 500 });
+  if (!grupo) return NextResponse.json({ code: 'server_error' }, { status: 500 });
 
   if (accion === 'agregar') {
     if (!user_id || !hasta) return NextResponse.json({ error: 'faltan datos' }, { status: 400 });
@@ -111,7 +98,7 @@ export async function POST(req: NextRequest) {
       { group_id: grupo.id, user_id, until_date: hasta, reason: reason || 'banca' },
       { onConflict: 'group_id,user_id,reason' }
     );
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return respuestaErrorDb(error);
     return NextResponse.json({ ok: true });
   }
 
@@ -124,7 +111,7 @@ export async function POST(req: NextRequest) {
       { group_id: grupo.id, user_id, until_date: '2099-12-31', reason: 'excluido' },
       { onConflict: 'group_id,user_id,reason' }
     );
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return respuestaErrorDb(error);
     return NextResponse.json({ ok: true });
   }
 
@@ -132,7 +119,7 @@ export async function POST(req: NextRequest) {
     if (!user_id) return NextResponse.json({ error: 'faltan datos' }, { status: 400 });
     const { error } = await service.from('guaranteed_spots')
       .delete().eq('group_id', grupo.id).eq('user_id', user_id).eq('reason', 'excluido');
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return respuestaErrorDb(error);
     return NextResponse.json({ ok: true });
   }
 
@@ -143,7 +130,7 @@ export async function POST(req: NextRequest) {
       { group_id: grupo.id, user_id, applies_to: hasta, reason: reason || 'atraso' },
       { onConflict: 'group_id,user_id,applies_to' }
     );
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return respuestaErrorDb(error);
     return NextResponse.json({ ok: true });
   }
 
@@ -151,7 +138,7 @@ export async function POST(req: NextRequest) {
     if (!user_id || !hasta) return NextResponse.json({ error: 'faltan datos' }, { status: 400 });
     const { error } = await service.from('player_sanctions')
       .delete().eq('group_id', grupo.id).eq('user_id', user_id).eq('applies_to', hasta);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return respuestaErrorDb(error);
     return NextResponse.json({ ok: true });
   }
 

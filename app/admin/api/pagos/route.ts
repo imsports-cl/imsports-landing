@@ -15,8 +15,8 @@
  * nombre, fecha y monto: nunca correos completos ni documentos.
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
 import { supabase as service } from '../../../../lib/supabase';
+import { requireAdmin } from '../../../../lib/admin/require-admin';
 import { buscarPagosAprobados, mpConfigurado, obtenerPago, MpError, MpNoConfigurado } from '../../../../lib/mp/client';
 import { repoSupabase } from '../../../../lib/mp/repo-supabase';
 import { ErrorPagos, estadoPagos, mapearPagador, sancionarNoPago, type Deps } from '../../../../lib/mp/servicio';
@@ -28,7 +28,6 @@ import { exigirMatchId } from '../../../../lib/mp/ids';
 import { asignarPagosADeudas, sancionHastaPagarActiva, ventanaConciliacion } from '../../../../lib/mp/deudas';
 import { aPagoMp, esPagoDePichanga } from '../../../../lib/mp/pagos-mp';
 
-const ADMINS = ['bmadain@gmail.com', 'pablo.ibanezd@gmail.com'];
 // Titulares que no pagan la cancha (Barham organiza y es admin).
 const NO_PAGAN = [...NO_PAGAN_CANCHA];
 // Galletas + Ibáñez
@@ -38,17 +37,6 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 export const fetchCache = 'force-no-store';
 const NO_STORE = { 'Cache-Control': 'no-store, max-age=0' };
-
-async function requireAdmin(req: NextRequest) {
-  const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!token) return { deny: NextResponse.json({ error: 'sin token' }, { status: 401 }) };
-  const anon = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!);
-  const { data: { user }, error } = await anon.auth.getUser(token);
-  if (error || !user?.email || !ADMINS.includes(user.email.toLowerCase())) {
-    return { deny: NextResponse.json({ error: 'sin acceso' }, { status: 403 }) };
-  }
-  return { user };
-}
 
 function deps(): Deps {
   return {
@@ -85,8 +73,8 @@ function fallo(e: unknown) {
 }
 
 export async function GET(req: NextRequest) {
-  const { deny } = await requireAdmin(req);
-  if (deny) return deny;
+  const auth = await requireAdmin(req);
+  if (auth.deny) return auth.deny;
   try {
     // Cada GET consulta MercadoPago en el momento: nunca cachear (botón «Revisar pagos»)
     const matchId = req.nextUrl.searchParams.get('match_id');
@@ -113,8 +101,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const { deny, user } = await requireAdmin(req);
-  if (deny) return deny;
+  const auth = await requireAdmin(req);
+  if (auth.deny) return auth.deny;
+  const user = auth.user;
   const body = await req.json().catch(() => ({}));
   try {
     const { data: adminRow } = await service.from('users').select('id').eq('email', user!.email!).maybeSingle();
