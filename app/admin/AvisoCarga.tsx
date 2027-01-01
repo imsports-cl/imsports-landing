@@ -8,6 +8,7 @@ import {
   MSG_TEMPORAL,
   textoEsperaReintento,
   type VistaError,
+  puedeMoverFocoReintento,
 } from '../../lib/admin/errores';
 
 const S = { accent: '#00E676', border: '#2A2A2A', dim: '#9A9A9A' };
@@ -33,6 +34,9 @@ export function AvisoCarga({
 
   useEffect(() => {
     if (!restaurarFoco) return;
+    const activo = typeof document !== 'undefined' ? document.activeElement : null;
+    const body = typeof document !== 'undefined' ? document.body : null;
+    if (!puedeMoverFocoReintento(activo, btnRef.current, body)) return;
     if (enRequest) avisoRef.current?.focus();
     else btnRef.current?.focus();
   }, [enRequest, restaurarFoco, vista.kind]);

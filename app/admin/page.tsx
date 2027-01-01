@@ -16,9 +16,12 @@ import { AvisoCarga } from './AvisoCarga';
 import {
   MSG_SIN_ACCESO,
   MSG_LISTA,
+  claveSesion,
   debeEnfocarTrasCarga,
   pestanaDesdeQuery,
   pestanaNecesitaPanelPesado,
+  puedeMoverFocoReintento,
+  verifyListoParaToken,
   type VistaError,
 } from '../../lib/admin/errores';
 
@@ -138,6 +141,8 @@ export default function AdminPage() {
   const tituloRef = useRef<HTMLHeadingElement>(null);
   const contenidoRef = useRef<HTMLDivElement>(null);
   const focoUsuario = useRef(false);
+  const sesionClave = useRef<string | null>(null);
+  const tokenActual = useRef<string | null>(null);
 
   useEffect(() => {
     supa.auth.getSession().then(({ data: { session } }) => { setSession(session); setReady(true); });
@@ -181,6 +186,7 @@ export default function AdminPage() {
       },
     });
     setProgreso(null);
+    if (tokenActual.current !== tok) return false;
     if (r.ok) {
       setDenied(false);
       setAuthOk(true);
@@ -211,12 +217,19 @@ export default function AdminPage() {
       },
     });
     setProgreso(null);
+    if (tokenActual.current !== tok) return;
+    if (!verifyListoParaToken(verifyTok.current, tok)) return;
     if (r.ok && r.data) {
       setData(r.data);
       setPanelErr(null);
       setDenied(false);
       if (debeEnfocarTrasCarga(focoUsuario.current ? 'usuario' : 'auto')) {
-        queueMicrotask(() => contenidoRef.current?.focus());
+        queueMicrotask(() => {
+          const activo = document.activeElement;
+          if (puedeMoverFocoReintento(activo, null, document.body) || activo === contenidoRef.current) {
+            contenidoRef.current?.focus();
+          }
+        });
       }
       focoUsuario.current = false;
       return;
@@ -226,24 +239,46 @@ export default function AdminPage() {
     setPanelErr(r.vista);
   };
 
+  const limpiarPanel = () => {
+    setData(null);
+    setMod(null);
+    setDenied(false);
+    setAuthOk(false);
+    setPanelErr(null);
+    setProgreso(null);
+    setBusy(false);
+    verifyTok.current = null;
+    controlVerify.current.cancelarPendiente();
+    controlPanel.current.cancelarPendiente();
+  };
+
   useEffect(() => {
-    if (!session) {
-      setData(null); setDenied(false); setAuthOk(false); setPanelErr(null);
-      verifyTok.current = null;
-      return;
+    const clave = claveSesion(session);
+    tokenActual.current = session?.access_token ?? null;
+    if (sesionClave.current !== clave) {
+      limpiarPanel();
+      sesionClave.current = clave;
     }
+    if (!session) return;
     if (!tabReady) return;
     if (verifyTok.current === session.access_token) return;
     verificar(session.access_token);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.access_token, tabReady]);
+  }, [session?.access_token, session?.user?.id, tabReady]);
 
   useEffect(() => {
     if (!session || !authOk || !tabReady) return;
+    if (!verifyListoParaToken(verifyTok.current, session.access_token)) return;
     if (!pestanaNecesitaPanelPesado(tab)) return;
     cargar(session.access_token, cupos, true).catch(() => setPanelErr({ kind: 'temporary' }));
+    return () => { controlPanel.current.cancelarPendiente(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, cupos, authOk, session, tabReady]);
+  }, [tab, cupos, authOk, session?.access_token, tabReady]);
+
+  useEffect(() => () => {
+    controlVerify.current.cancelarPendiente();
+    controlPanel.current.cancelarPendiente();
+  }, []);
 
   /** Cupos asegurados (agregar/quitar/restaurar) y sanciones (sancionar/quitar_sancion) */
   const mutarCupo = async (accion: string, user_id: string, hasta?: string, reason?: string) => {
@@ -308,7 +343,10 @@ export default function AdminPage() {
   // Moderación: se carga aparte, solo al abrir la pestaña.
   const cargarModeracion = async () => {
     if (!session) return;
-    const r = await adminGet<ModData>(urlAdmin('/admin/api/moderacion'), session.access_token);
+    const tok = session.access_token;
+    if (!verifyListoParaToken(verifyTok.current, tok)) return;
+    const r = await adminGet<ModData>(urlAdmin('/admin/api/moderacion'), tok);
+    if (tokenActual.current !== tok) return;
     if (r.ok && r.data) { setMod(r.data); setPanelErr(null); }
     else if (r.vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); }
     else setPanelErr(r.vista);
@@ -864,16 +902,18 @@ export default function AdminPage() {
               </section>
             )}
 
-            {tab === 'novedades' && session && (
+            {tab === 'novedades' && session && verifyListoParaToken(verifyTok.current, session.access_token) && (
               <Novedades
+                key={session.access_token}
                 token={session.access_token}
                 onForbidden={() => { setDenied(true); setAuthOk(false); }}
                 onRelogin={() => supa.auth.signOut()}
               />
             )}
 
-            {tab === 'pagos' && session && (
+            {tab === 'pagos' && session && verifyListoParaToken(verifyTok.current, session.access_token) && (
               <Pagos
+                key={session.access_token}
                 token={session.access_token}
                 email={session.user.email}
                 onForbidden={() => { setDenied(true); setAuthOk(false); }}

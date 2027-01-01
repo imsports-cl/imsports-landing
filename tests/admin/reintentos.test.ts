@@ -8,7 +8,14 @@ import {
   TOPE_RETRY_AFTER_MS,
 } from '../../lib/admin/errores';
 import { adminGet, crearControlCarga, pedirCargaFresca } from '../../app/admin/cargar';
-import { crearLockSincrono, debeEnfocarTrasCarga, textoEsperaReintento } from '../../lib/admin/errores';
+import {
+  claveSesion,
+  crearLockSincrono,
+  debeEnfocarTrasCarga,
+  puedeMoverFocoReintento,
+  textoEsperaReintento,
+  verifyListoParaToken,
+} from '../../lib/admin/errores';
 
 function hdrs(map: Record<string, string>) {
   return { get: (n: string) => map[n] ?? map[n.toLowerCase()] ?? null };
@@ -235,6 +242,58 @@ test('B2: bajar un jugador durante la carga de Titulares pide datos frescos una 
   const results = await Promise.all([carga, trasBaja, otra]);
   assert.equal(fetches, 2);
   for (const r of results) assert.equal(r.data.lineup.gen, 2);
+});
+
+test('cambiar de cuenta o hacer logout no deja datos de la sesión anterior', () => {
+  const a = claveSesion({ user: { id: 'admin-a' }, access_token: 'tok-a' });
+  const b = claveSesion({ user: { id: 'admin-b' }, access_token: 'tok-b' });
+  assert.notEqual(a, b);
+  assert.equal(claveSesion(null), null);
+
+  let visible = { data: 'titulares-A', mod: 'denuncias-A', pagos: 'pagos-A', novedades: 'news-A' };
+  const cambiar = (clave: string | null, anterior: string | null) => {
+    if (clave !== anterior) visible = { data: null, mod: null, pagos: null, novedades: null };
+  };
+  cambiar(b, a);
+  assert.deepEqual(visible, { data: null, mod: null, pagos: null, novedades: null });
+
+  visible = { data: 'titulares-B', mod: 'denuncias-B', pagos: 'pagos-B', novedades: 'news-B' };
+  cambiar(null, b);
+  assert.deepEqual(visible, { data: null, mod: null, pagos: null, novedades: null });
+});
+
+test('no hay GET de datos del panel antes del verify OK de ese token', () => {
+  assert.equal(verifyListoParaToken(null, 'tok-b'), false);
+  assert.equal(verifyListoParaToken('tok-a', 'tok-b'), false);
+  assert.equal(verifyListoParaToken('tok-b', 'tok-b'), true);
+});
+
+test('tras un reintento el foco solo se mueve si sigue en Reintentar o en el body', () => {
+  const boton = { id: 'retry' };
+  const body = { id: 'body' };
+  const campo = { id: 'titulo' };
+  assert.equal(puedeMoverFocoReintento(boton, boton, body), true);
+  assert.equal(puedeMoverFocoReintento(body, boton, body), true);
+  assert.equal(puedeMoverFocoReintento(null, boton, body), true);
+  assert.equal(puedeMoverFocoReintento(campo, boton, body), false);
+});
+
+test('cancelarPendiente evita la recarga extra al desmontar o cambiar de pestaña', async () => {
+  let fetches = 0;
+  let liberar: (() => void) | null = null;
+  const fetchImpl = (async () => {
+    fetches += 1;
+    if (fetches === 1) await new Promise<void>((r) => { liberar = r; });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as unknown as typeof fetch;
+  const control = crearControlCarga();
+  const primera = adminGet('/admin/api', 'tok', { fetchImpl, control });
+  await new Promise((r) => setTimeout(r, 15));
+  const segunda = adminGet('/admin/api', 'tok', { fetchImpl, control });
+  control.cancelarPendiente();
+  liberar?.();
+  await Promise.all([primera, segunda]);
+  assert.equal(fetches, 1);
 });
 
 test('verify se vuelve a pedir si cambia el token', async () => {

@@ -32,6 +32,7 @@ export type ProgresoCarga = {
 export type ControlCarga = {
   adelantar: () => void;
   enCurso: () => boolean;
+  cancelarPendiente: () => void;
 };
 
 export function crearControlCarga(): ControlCarga & {
@@ -49,6 +50,10 @@ export function crearControlCarga(): ControlCarga & {
     _token: null as string | null,
     adelantar() { c._adelantar?.(); },
     enCurso() { return c._ocupado; },
+    cancelarPendiente() {
+      c._pendiente = null;
+      c._adelantar?.();
+    },
   };
   return c;
 }

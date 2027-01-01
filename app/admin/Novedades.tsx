@@ -14,6 +14,7 @@ import {
   MSG_PUBLICAR_OTRA_VEZ,
   crearLockSincrono,
   debeEnfocarTrasCarga,
+  puedeMoverFocoReintento,
   type VistaError,
 } from '../../lib/admin/errores';
 
@@ -84,7 +85,10 @@ export default function Novedades({
       setAusp(r.data.auspiciadores);
       setCargaErr(null);
       if (debeEnfocarTrasCarga(origen) || debeEnfocarTrasCarga(focoUsuario.current ? 'usuario' : 'auto')) {
-        queueMicrotask(() => listaRef.current?.focus());
+        queueMicrotask(() => {
+          const activo = document.activeElement;
+          if (puedeMoverFocoReintento(activo, null, document.body)) listaRef.current?.focus();
+        });
       }
       focoUsuario.current = false;
       return;
@@ -92,7 +96,12 @@ export default function Novedades({
     if (r.vista.kind === 'forbidden') { onForbidden?.(); return; }
     setCargaErr(r.vista);
   };
-  useEffect(() => { cargar('auto'); /* eslint-disable-next-line */ }, [token]);
+  useEffect(() => {
+    setNoticias(null); setAusp(null); setCargaErr(null); setAvisoPublicar(''); setReintentoPublicar(false); setProgreso(null);
+    cargar('auto');
+    return () => { controlCarga.current.cancelarPendiente(); };
+    /* eslint-disable-next-line */
+  }, [token]);
 
   const post = async (payload: Record<string, unknown>, clave: string, confirmar?: string) => {
     if (confirmar && !window.confirm(confirmar)) return false;

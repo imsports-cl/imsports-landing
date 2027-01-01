@@ -99,6 +99,25 @@ export function debeEnfocarTrasCarga(origen: 'auto' | 'usuario'): boolean {
   return origen === 'usuario';
 }
 
+/** Tras un reintento, solo mover el foco si sigue en el botón o en el body. */
+export function puedeMoverFocoReintento(
+  activo: { id?: string } | null | undefined,
+  boton: unknown,
+  body: unknown,
+): boolean {
+  if (activo == null || activo === body) return true;
+  return activo === boton;
+}
+
+export function claveSesion(session: { user?: { id?: string } | null; access_token?: string } | null): string | null {
+  if (!session?.access_token) return null;
+  return `${session.user?.id || ''}|${session.access_token}`;
+}
+
+export function verifyListoParaToken(verifyTok: string | null, token: string | null | undefined): boolean {
+  return Boolean(token) && verifyTok === token;
+}
+
 
 export function textoEsperaReintento(segundos: number, intento: number): string {
   return `Volveremos a intentar en ${segundos} segundos (intento ${intento} de 2).`;
