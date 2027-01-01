@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --conditions=react-server --import tsx --test tests/mp/*.test.ts"
+    "test": "node --conditions=react-server --import tsx --test tests/mp/*.test.ts tests/admin/*.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.39.7",

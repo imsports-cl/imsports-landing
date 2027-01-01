@@ -4,7 +4,19 @@
  * auspiciadores. Al publicar una noticia, la base manda push a todos
  * (trigger tr_news_notify) — el panel solo crea la fila.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { adminGet, crearControlCarga, urlAdmin, type ProgresoCarga } from './cargar';
+import { AvisoCarga } from './AvisoCarga';
+import {
+  MSG_NOTICIAS,
+  MSG_PUBLICAR,
+  MSG_PUBLICAR_CONFIRMAR,
+  MSG_PUBLICAR_OTRA_VEZ,
+  crearLockSincrono,
+  debeEnfocarTrasCarga,
+  puedeMoverFocoReintento,
+  type VistaError,
+} from '../../lib/admin/errores';
 
 const S = {
   bg: '#0A0A0A', card: '#161616', border: '#2A2A2A',
@@ -33,41 +45,118 @@ const btn = (primary = false): React.CSSProperties => ({
 });
 const fecha = (iso: string) => new Date(iso).toLocaleString('es-CL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
-export default function Novedades({ token }: { token: string }) {
+export default function Novedades({
+  token, onForbidden, onRelogin,
+}: { token: string; onForbidden?: () => void; onRelogin?: () => void }) {
   const [noticias, setNoticias] = useState<Noticia[] | null>(null);
   const [ausp, setAusp] = useState<Auspiciador[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [n, setN] = useState({ title: '', body: '', image_url: '', link_url: '', link_label: '', pinned: false, notify: true });
   const [a, setA] = useState({ name: '', tagline: '', logo_url: '', link_url: '', sort_order: 0, starts_at: '', ends_at: '' });
+  const [cargaErr, setCargaErr] = useState<VistaError | null>(null);
+  const [avisoPublicar, setAvisoPublicar] = useState('');
+  const [reintentoPublicar, setReintentoPublicar] = useState(false);
+  const [progreso, setProgreso] = useState<ProgresoCarga | null>(null);
+  const lockPub = useRef(crearLockSincrono());
+  const controlCarga = useRef(crearControlCarga());
+  const listaRef = useRef<HTMLHeadingElement>(null);
+  const focoUsuario = useRef(false);
+  const tokenVivo = useRef(token);
+  tokenVivo.current = token;
 
-  const cargar = async () => {
-    const r = await fetch('/admin/api/novedades', { headers: { Authorization: `Bearer ${token}` } });
-    if (r.ok) { const j = await r.json(); setNoticias(j.noticias); setAusp(j.auspiciadores); }
+  const cargar = async (origen: 'auto' | 'usuario' = 'auto', fresco = false) => {
+    if (controlCarga.current.enCurso() && !fresco) {
+      controlCarga.current.adelantar();
+      await controlCarga.current._promesa;
+      return;
+    }
+    const r = await adminGet<{ noticias: Noticia[]; auspiciadores: Auspiciador[] }>(
+      urlAdmin('/admin/api/novedades'),
+      token,
+      {
+        control: controlCarga.current,
+        onProgreso: (p) => {
+          if (tokenVivo.current !== token) return;
+          setProgreso(p);
+          if (p.fase === 'espera' && p.vista) setCargaErr(p.vista);
+        },
+      },
+    );
+    if (tokenVivo.current !== token) return;
+    setProgreso(null);
+    if (r.ok && r.data) {
+      setNoticias(r.data.noticias);
+      setAusp(r.data.auspiciadores);
+      setCargaErr(null);
+      if (debeEnfocarTrasCarga(origen) || debeEnfocarTrasCarga(focoUsuario.current ? 'usuario' : 'auto')) {
+        queueMicrotask(() => {
+          const activo = document.activeElement;
+          if (puedeMoverFocoReintento(activo, null, document.body)) listaRef.current?.focus();
+        });
+      }
+      focoUsuario.current = false;
+      return;
+    }
+    if (r.vista.kind === 'forbidden') { onForbidden?.(); return; }
+    setCargaErr(r.vista);
   };
-  useEffect(() => { cargar(); /* eslint-disable-next-line */ }, [token]);
+  useEffect(() => {
+    setNoticias(null); setAusp(null); setCargaErr(null); setAvisoPublicar(''); setReintentoPublicar(false); setProgreso(null);
+    cargar('auto');
+    return () => { controlCarga.current.cancelarPendiente(); };
+    /* eslint-disable-next-line */
+  }, [token]);
 
   const post = async (payload: Record<string, unknown>, clave: string, confirmar?: string) => {
     if (confirmar && !window.confirm(confirmar)) return false;
     setBusy(clave);
     try {
+      // POST: un solo intento. news_create nunca se reintenta (manda push a todos).
       const r = await fetch('/admin/api/novedades', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!r.ok) { alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción'); return false; }
-      await cargar();
+      if (!r.ok) {
+        if (payload.action === 'news_create') {
+          setAvisoPublicar(MSG_PUBLICAR);
+          setReintentoPublicar(true);
+          await cargar('usuario', true);
+          return false;
+        }
+        alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción');
+        return false;
+      }
+      setAvisoPublicar('');
+      setReintentoPublicar(false);
+      await cargar('usuario', true);
       return true;
+    } catch {
+      if (payload.action === 'news_create') {
+        setAvisoPublicar(MSG_PUBLICAR);
+        setReintentoPublicar(true);
+        await cargar('usuario', true);
+        return false;
+      }
+      alert('No se pudo completar la acción');
+      return false;
     } finally { setBusy(null); }
   };
 
   const publicar = async () => {
-    if (!n.title.trim()) { alert('Falta el título'); return; }
-    const msg = n.notify
-      ? `Se publica "${n.title}" y se manda una notificación push a todos los usuarios. ¿Continuar?`
-      : `Se publica "${n.title}" sin notificación. ¿Continuar?`;
-    if (await post({ action: 'news_create', ...n }, 'nueva', msg)) {
-      setN({ title: '', body: '', image_url: '', link_url: '', link_label: '', pinned: false, notify: true });
+    if (!lockPub.current.tomar()) return;
+    try {
+      if (!n.title.trim()) { alert('Falta el título'); return; }
+      const msg = reintentoPublicar
+        ? MSG_PUBLICAR_CONFIRMAR
+        : n.notify
+          ? `Se publica "${n.title}" y se manda una notificación push a todos los usuarios. ¿Continuar?`
+          : `Se publica "${n.title}" sin notificación. ¿Continuar?`;
+      if (await post({ action: 'news_create', ...n }, 'nueva', msg)) {
+        setN({ title: '', body: '', image_url: '', link_url: '', link_label: '', pinned: false, notify: true });
+      }
+    } finally {
+      lockPub.current.soltar();
     }
   };
 
@@ -82,6 +171,16 @@ export default function Novedades({ token }: { token: string }) {
 
   return (
     <>
+      {(cargaErr || progreso?.fase === 'espera') && (
+        <AvisoCarga
+          vista={cargaErr || progreso?.vista || { kind: 'temporary' }}
+          box={box}
+          progreso={progreso}
+          restaurarFoco={focoUsuario.current}
+          onRetry={() => { focoUsuario.current = true; cargar('usuario'); }}
+          onRelogin={() => onRelogin?.()}
+        />
+      )}
       <section style={box}>
         <h3 style={{ margin: '0 0 6px', fontSize: 16 }}>📣 Nueva noticia</h3>
         <p style={{ color: S.dim, fontSize: 13, margin: '0 0 12px' }}>
@@ -98,12 +197,17 @@ export default function Novedades({ token }: { token: string }) {
           <label><input type="checkbox" checked={n.notify} onChange={(e) => setN({ ...n, notify: e.target.checked })} /> Notificar a todos (push)</label>
           <label><input type="checkbox" checked={n.pinned} onChange={(e) => setN({ ...n, pinned: e.target.checked })} /> Fijar arriba</label>
         </div>
-        <button style={btn(true)} disabled={busy === 'nueva'} onClick={publicar}>{busy === 'nueva' ? 'Publicando…' : 'Publicar'}</button>
+        {avisoPublicar && (
+          <p role="alert" style={{ margin: '0 0 10px', color: '#F6C453', fontSize: 14 }}>{avisoPublicar}</p>
+        )}
+        <button style={btn(true)} disabled={busy === 'nueva'} onClick={publicar}>
+          {busy === 'nueva' ? 'Publicando…' : reintentoPublicar ? MSG_PUBLICAR_OTRA_VEZ : 'Publicar'}
+        </button>
       </section>
 
       <section style={box}>
-        <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>Noticias publicadas {noticias ? `(${noticias.length})` : ''}</h3>
-        {!noticias ? <p style={{ color: S.dim }}>Cargando…</p> : noticias.length === 0 ? <p style={{ color: S.dim }}>Aún no hay noticias.</p> : (
+        <h3 ref={listaRef} tabIndex={-1} style={{ margin: '0 0 12px', fontSize: 16 }}>Noticias publicadas {noticias ? `(${noticias.length})` : ''}</h3>
+        {(cargaErr || progreso?.fase === 'espera') && !noticias ? <p style={{ color: S.dim }}>{MSG_NOTICIAS}</p> : !noticias ? <p style={{ color: S.dim }}>Cargando…</p> : noticias.length === 0 ? <p style={{ color: S.dim }}>Aún no hay noticias.</p> : (
           noticias.map((x) => (
             <div key={x.id} style={{ border: `1px solid ${S.border}`, borderRadius: 12, padding: 14, marginBottom: 10, background: '#0F0F0F', opacity: x.is_active ? 1 : 0.55 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -141,7 +245,7 @@ export default function Novedades({ token }: { token: string }) {
 
       <section style={box}>
         <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>Auspiciadores {ausp ? `(${ausp.length})` : ''}</h3>
-        {!ausp ? <p style={{ color: S.dim }}>Cargando…</p> : ausp.length === 0 ? <p style={{ color: S.dim }}>Aún no hay auspiciadores.</p> : (
+        {(cargaErr || progreso?.fase === 'espera') && !ausp ? <p style={{ color: S.dim }}>{MSG_NOTICIAS}</p> : !ausp ? <p style={{ color: S.dim }}>Cargando…</p> : ausp.length === 0 ? <p style={{ color: S.dim }}>Aún no hay auspiciadores.</p> : (
           ausp.map((x) => (
             <div key={x.id} style={{ display: 'flex', gap: 14, alignItems: 'center', border: `1px solid ${S.border}`, borderRadius: 12, padding: 12, marginBottom: 10, background: '#0F0F0F', opacity: x.is_active ? 1 : 0.55, flexWrap: 'wrap' }}>
               {x.logo_url ? <img src={x.logo_url} alt="" style={{ width: 48, height: 48, borderRadius: 10, objectFit: 'contain', background: '#fff' }} /> : <div style={{ width: 48, height: 48, borderRadius: 10, background: S.border }} />}

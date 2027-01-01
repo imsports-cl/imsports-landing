@@ -15,8 +15,8 @@
  * nombre, fecha y monto: nunca correos completos ni documentos.
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
 import { supabase as service } from '../../../../lib/supabase';
+import { requireAdmin } from '../../../../lib/admin/require-admin';
 import { buscarPagosAprobados, mpConfigurado, obtenerPago, MpError, MpNoConfigurado } from '../../../../lib/mp/client';
 import { repoSupabase } from '../../../../lib/mp/repo-supabase';
 import { ErrorPagos, estadoPagos, mapearPagador, sancionarNoPago, type Deps } from '../../../../lib/mp/servicio';
@@ -28,7 +28,6 @@ import { exigirMatchId } from '../../../../lib/mp/ids';
 import { asignarPagosADeudas, sancionHastaPagarActiva, ventanaConciliacion } from '../../../../lib/mp/deudas';
 import { aPagoMp, esPagoDePichanga } from '../../../../lib/mp/pagos-mp';
 
-const ADMINS = ['bmadain@gmail.com', 'pablo.ibanezd@gmail.com'];
 // Titulares que no pagan la cancha (Barham organiza y es admin).
 const NO_PAGAN = [...NO_PAGAN_CANCHA];
 // Galletas + Ibáñez
@@ -38,17 +37,6 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 export const fetchCache = 'force-no-store';
 const NO_STORE = { 'Cache-Control': 'no-store, max-age=0' };
-
-async function requireAdmin(req: NextRequest) {
-  const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!token) return { deny: NextResponse.json({ error: 'sin token' }, { status: 401 }) };
-  const anon = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!);
-  const { data: { user }, error } = await anon.auth.getUser(token);
-  if (error || !user?.email || !ADMINS.includes(user.email.toLowerCase())) {
-    return { deny: NextResponse.json({ error: 'sin acceso' }, { status: 403 }) };
-  }
-  return { user };
-}
 
 function deps(): Deps {
   return {
@@ -73,20 +61,32 @@ async function extraDeudas(d: ReturnType<typeof deps>) {
   }
 }
 
+function codigoFalloPagos(status: number): 'unauthenticated' | 'admin_forbidden' | 'auth_unavailable' | 'db_timeout' | 'server_error' {
+  if (status === 401) return 'unauthenticated';
+  if (status === 403) return 'admin_forbidden';
+  if (status === 503) return 'auth_unavailable';
+  return 'server_error';
+}
+
 function fallo(e: unknown) {
-  if (e instanceof ErrorPagos) return NextResponse.json({ error: e.message }, { status: e.status });
-  if (e instanceof MpNoConfigurado) return NextResponse.json({ error: e.message }, { status: 503 });
+  if (e instanceof ErrorPagos) {
+    return NextResponse.json({ error: e.message, code: codigoFalloPagos(e.status) }, { status: e.status });
+  }
+  if (e instanceof MpNoConfigurado) {
+    return NextResponse.json({ error: e.message, code: 'server_error' }, { status: 503 });
+  }
   if (e instanceof MpError) {
     console.error('[admin/pagos] MercadoPago', e.status); // solo el status, nunca headers ni token
-    return NextResponse.json({ error: `MercadoPago no respondió bien (${e.status})` }, { status: 502 });
+    return NextResponse.json({ error: `MercadoPago no respondió bien (${e.status})`, code: 'server_error' }, { status: 502 });
   }
   console.error('[admin/pagos]', (e as any)?.message ?? 'error');
-  return NextResponse.json({ error: 'error interno' }, { status: 500 });
+  const code = String((e as any)?.code ?? '') === '57014' ? 'db_timeout' : 'server_error';
+  return NextResponse.json({ error: 'error interno', code }, { status: 500 });
 }
 
 export async function GET(req: NextRequest) {
-  const { deny } = await requireAdmin(req);
-  if (deny) return deny;
+  const auth = await requireAdmin(req);
+  if (auth.deny) return auth.deny;
   try {
     // Cada GET consulta MercadoPago en el momento: nunca cachear (botón «Revisar pagos»)
     const matchId = req.nextUrl.searchParams.get('match_id');
@@ -113,8 +113,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const { deny, user } = await requireAdmin(req);
-  if (deny) return deny;
+  const auth = await requireAdmin(req);
+  if (auth.deny) return auth.deny;
+  const user = auth.user;
   const body = await req.json().catch(() => ({}));
   try {
     const { data: adminRow } = await service.from('users').select('id').eq('email', user!.email!).maybeSingle();

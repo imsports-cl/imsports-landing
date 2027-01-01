@@ -5,12 +5,27 @@
  * Acceso: solo emails en la allowlist del API (/admin/api).
  * Login con Google o email+clave (cuentas de la app).
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Novedades from './Novedades';
 import Pagos from './Pagos';
 import { CONFIRMACION_MARCAR_PAGADO, textoFechasPendientes } from '../../lib/cierre/fechas';
 import { copiaReglasAdmin, type Fragmento } from './copia-reglas';
 import { createClient, type Session } from '@supabase/supabase-js';
+import { adminGet, crearControlCarga, urlAdmin, type ProgresoCarga } from './cargar';
+import { AvisoCarga } from './AvisoCarga';
+import {
+  MSG_SIN_ACCESO,
+  MSG_LISTA,
+  claveSesion,
+  debeEnfocarTrasCarga,
+  pestanaDesdeQuery,
+  pestanaNecesitaPanelPesado,
+  estadoVisibleTrasCambioSesion,
+  puedeAplicarRespuesta,
+  puedeMoverFocoReintento,
+  verifyListoParaToken,
+  type VistaError,
+} from '../../lib/admin/errores';
 
 const supa = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://whxufmuakpmuyiatfttr.supabase.co',
@@ -53,6 +68,7 @@ interface PanelData {
   registrados: RegRow[]; lineup: Lineup; miembros: Miembro[];
   /** Lo manda /admin/api. Apagado: los textos de ayuda quedan como en prod. */
   sancion_hasta_pagar?: boolean;
+  listas_incompletas?: boolean;
 }
 
 function Trozos({ partes, color }: { partes: Fragmento[]; color?: string }) {
@@ -106,6 +122,9 @@ export default function AdminPage() {
   const [loginErr, setLoginErr] = useState('');
   const [data, setData] = useState<PanelData | null>(null);
   const [denied, setDenied] = useState(false);
+  const [authOk, setAuthOk] = useState(false);
+  const [panelErr, setPanelErr] = useState<VistaError | null>(null);
+  const [tabReady, setTabReady] = useState(false);
   const [tab, setTab] = useState<'titulares' | 'pagos' | 'ranking' | 'registrados' | 'moderacion' | 'novedades'>('titulares');
   const [mod, setMod] = useState<ModData | null>(null);
   const [ocupado, setOcupado] = useState<string | null>(null);
@@ -117,6 +136,36 @@ export default function AdminPage() {
   // Form "pierde cupo"
   const [sancUser, setSancUser] = useState('');
   const [sancMotivo, setSancMotivo] = useState('atraso');
+  const [progreso, setProgreso] = useState<ProgresoCarga | null>(null);
+  const verifyTok = useRef<string | null>(null);
+  const controlVerify = useRef(crearControlCarga());
+  const controlPanel = useRef(crearControlCarga());
+  const tituloRef = useRef<HTMLHeadingElement>(null);
+  const contenidoRef = useRef<HTMLDivElement>(null);
+  const focoUsuario = useRef(false);
+  const sesionClave = useRef<string | null>(null);
+  const tokenActual = useRef<string | null>(null);
+  const [claveVista, setClaveVista] = useState<string | null>(null);
+  const claveAhora = claveSesion(session);
+  tokenActual.current = session?.access_token ?? null;
+  if (claveAhora !== claveVista) {
+    setClaveVista(claveAhora);
+    const vacio = estadoVisibleTrasCambioSesion(
+      { data, mod, denied, authOk, panelErr, progreso },
+      claveVista,
+      claveAhora,
+      { data: null, mod: null, denied: false, authOk: false, panelErr: null, progreso: null },
+    );
+    if (vacio.data !== data) setData(null);
+    if (vacio.mod !== mod) setMod(null);
+    if (vacio.denied !== denied) setDenied(false);
+    if (vacio.authOk !== authOk) setAuthOk(false);
+    if (vacio.panelErr !== panelErr) setPanelErr(null);
+    if (vacio.progreso !== progreso) setProgreso(null);
+    setBusy(false);
+    setOcupado(null);
+    verifyTok.current = null;
+  }
 
   useEffect(() => {
     supa.auth.getSession().then(({ data: { session } }) => { setSession(session); setReady(true); });
@@ -124,17 +173,140 @@ export default function AdminPage() {
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  const cargar = async (tok: string, n = cupos) => {
-    const r = await fetch(`/admin/api?cupos=${n}`, { headers: { Authorization: `Bearer ${tok}` } });
-    if (r.status === 403) { setDenied(true); return; }
-    if (!r.ok) { setDenied(true); return; }
-    setData(await r.json());
+  useEffect(() => {
+    setTab(pestanaDesdeQuery(new URLSearchParams(window.location.search).get('tab')));
+    setTabReady(true);
+  }, []);
+
+  const irA = (t: typeof tab) => {
+    setPanelErr(null);
+    setTab(t);
+    const u = new URL(window.location.href);
+    if (t === 'titulares') u.searchParams.delete('tab');
+    else u.searchParams.set('tab', t);
+    window.history.replaceState(null, '', `${u.pathname}${u.search}${u.hash}`);
+  };
+
+  const aplicarFallo = (vista: VistaError) => {
+    if (vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); setPanelErr(null); return; }
+    setDenied(false);
+    setPanelErr(vista);
+  };
+
+  const verificar = async (tok: string) => {
+    if (controlVerify.current.enCurso()) {
+      if (controlVerify.current._token === tok) {
+        controlVerify.current.adelantar();
+        return false;
+      }
+      // Otra cuenta o sesión: no descartar; re-verificar al terminar la actual.
+    }
+    const r = await adminGet(urlAdmin('/admin/api/verify'), tok, {
+      control: controlVerify.current,
+      onProgreso: (p) => {
+        if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
+        setProgreso(p);
+        if (p.fase === 'espera' && p.vista) setPanelErr(p.vista);
+      },
+    });
+    if (!puedeAplicarRespuesta(tok, tokenActual.current)) return false;
+    setProgreso(null);
+    if (r.ok) {
+      setDenied(false);
+      setAuthOk(true);
+      setPanelErr(null);
+      verifyTok.current = tok;
+      if (debeEnfocarTrasCarga(focoUsuario.current ? 'usuario' : 'auto')) {
+        queueMicrotask(() => {
+          if (puedeMoverFocoReintento(document.activeElement, null, document.body)) {
+            tituloRef.current?.focus();
+          }
+        });
+      }
+      focoUsuario.current = false;
+      return true;
+    }
+    setAuthOk(false);
+    aplicarFallo(r.vista);
+    return false;
+  };
+
+  const cargar = async (tok: string, n = cupos, fresco = false) => {
+    if (controlPanel.current.enCurso() && !fresco) {
+      controlPanel.current.adelantar();
+      await controlPanel.current._promesa;
+      return;
+    }
+    const r = await adminGet<PanelData>(urlAdmin(`/admin/api?cupos=${n}`), tok, {
+      control: controlPanel.current,
+      onProgreso: (p) => {
+        if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
+        setProgreso(p);
+        if (p.fase === 'espera' && p.vista) setPanelErr(p.vista);
+      },
+    });
+    if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
+    setProgreso(null);
+    if (!verifyListoParaToken(verifyTok.current, tok)) return;
+    if (r.ok && r.data) {
+      setData(r.data);
+      setPanelErr(null);
+      setDenied(false);
+      if (debeEnfocarTrasCarga(focoUsuario.current ? 'usuario' : 'auto')) {
+        queueMicrotask(() => {
+          if (puedeMoverFocoReintento(document.activeElement, null, document.body)) {
+            contenidoRef.current?.focus();
+          }
+        });
+      }
+      focoUsuario.current = false;
+      return;
+    }
+    if (r.vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); setData(null); return; }
+    setData(null);
+    setPanelErr(r.vista);
+  };
+
+  const limpiarPanel = () => {
+    setData(null);
+    setMod(null);
+    setDenied(false);
+    setAuthOk(false);
+    setPanelErr(null);
+    setProgreso(null);
+    setBusy(false);
+    verifyTok.current = null;
+    controlVerify.current.cancelarPendiente();
+    controlPanel.current.cancelarPendiente();
   };
 
   useEffect(() => {
-    if (!session) { setData(null); setDenied(false); return; }
-    cargar(session.access_token).catch(() => setDenied(true));
-  }, [session, cupos]);
+    const clave = claveSesion(session);
+    tokenActual.current = session?.access_token ?? null;
+    if (sesionClave.current !== clave) {
+      limpiarPanel();
+      sesionClave.current = clave;
+    }
+    if (!session) return;
+    if (!tabReady) return;
+    if (verifyTok.current === session.access_token) return;
+    verificar(session.access_token);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.access_token, session?.user?.id, tabReady]);
+
+  useEffect(() => {
+    if (!session || !authOk || !tabReady) return;
+    if (!verifyListoParaToken(verifyTok.current, session.access_token)) return;
+    if (!pestanaNecesitaPanelPesado(tab)) return;
+    cargar(session.access_token, cupos, true).catch(() => setPanelErr({ kind: 'temporary' }));
+    return () => { controlPanel.current.cancelarPendiente(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, cupos, authOk, session?.access_token, tabReady]);
+
+  useEffect(() => () => {
+    controlVerify.current.cancelarPendiente();
+    controlPanel.current.cancelarPendiente();
+  }, []);
 
   /** Cupos asegurados (agregar/quitar/restaurar) y sanciones (sancionar/quitar_sancion) */
   const mutarCupo = async (accion: string, user_id: string, hasta?: string, reason?: string) => {
@@ -146,7 +318,7 @@ export default function AdminPage() {
         headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ accion, user_id, hasta, reason }),
       });
-      await cargar(session.access_token);
+      await cargar(session.access_token, cupos, true);
     } finally { setBusy(false); }
   };
   // 041: saldar a mano (efectivo/transferencia). El saldo por MP lo hace la conciliación.
@@ -159,7 +331,7 @@ export default function AdminPage() {
         headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ accion: 'saldar_deuda', user_id }),
       });
-      await cargar(session.access_token);
+      await cargar(session.access_token, cupos, true);
     } finally { setBusy(false); }
   };
 
@@ -179,7 +351,7 @@ export default function AdminPage() {
         headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ accion: 'bajar', user_id, match_id: data.lineup.match.id, sancionar }),
       });
-      await cargar(session.access_token);
+      await cargar(session.access_token, cupos, true);
     } finally { setBusy(false); }
   };
 
@@ -192,17 +364,22 @@ export default function AdminPage() {
         headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ accion: 'reincorporar', user_id, match_id: data.lineup.match.id }),
       });
-      await cargar(session.access_token);
+      await cargar(session.access_token, cupos, true);
     } finally { setBusy(false); }
   };
 
   // Moderación: se carga aparte, solo al abrir la pestaña.
   const cargarModeracion = async () => {
     if (!session) return;
-    const r = await fetch('/admin/api/moderacion', { headers: { Authorization: `Bearer ${session.access_token}` } });
-    if (r.ok) setMod(await r.json());
+    const tok = session.access_token;
+    if (!verifyListoParaToken(verifyTok.current, tok)) return;
+    const r = await adminGet<ModData>(urlAdmin('/admin/api/moderacion'), tok);
+    if (tokenActual.current !== tok) return;
+    if (r.ok && r.data) { setMod(r.data); setPanelErr(null); }
+    else if (r.vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); }
+    else setPanelErr(r.vista);
   };
-  useEffect(() => { if (tab === 'moderacion') cargarModeracion(); /* eslint-disable-next-line */ }, [tab, session]);
+  useEffect(() => { if (tab === 'moderacion' && authOk) cargarModeracion(); /* eslint-disable-next-line */ }, [tab, session, authOk]);
 
   const accionMod = async (payload: Record<string, unknown>, clave: string, confirmar?: string) => {
     if (!session) return;
@@ -244,13 +421,13 @@ export default function AdminPage() {
   return (
     <main style={{ minHeight: '100vh', background: S.bg, color: S.text, fontFamily: 'Inter, -apple-system, sans-serif', padding: '32px 16px' }}>
       <div style={{ maxWidth: 900, margin: '0 auto' }}>
-        <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div style={{ width: 36, height: 36, background: S.accent, color: '#0A0A0A', borderRadius: 9, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}>IM</div>
-            <h1 style={{ fontSize: 20, fontWeight: 800, margin: 0 }}>Panel Admin · Galletas + Ibáñez</h1>
+        <header className="admin-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <div style={{ width: 36, height: 36, background: S.accent, color: '#0A0A0A', borderRadius: 9, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, flexShrink: 0 }}>IM</div>
+            <h1 ref={tituloRef} tabIndex={-1} style={{ fontSize: 20, fontWeight: 800, margin: 0 }}>Panel Admin · Galletas + Ibáñez</h1>
           </div>
           {session && (
-            <button onClick={() => supa.auth.signOut()} style={{ background: 'none', border: `1px solid ${S.border}`, color: S.dim, borderRadius: 8, padding: '6px 12px', cursor: 'pointer' }}>
+            <button className="admin-header-salir" onClick={() => supa.auth.signOut()} style={{ background: 'none', border: `1px solid ${S.border}`, color: S.dim, borderRadius: 8, padding: '6px 12px', cursor: 'pointer' }}>
               Salir
             </button>
           )}
@@ -274,17 +451,26 @@ export default function AdminPage() {
             </form>
           </div>
         ) : denied ? (
-          <div style={{ ...box, maxWidth: 420, margin: '60px auto', textAlign: 'center' }}>
+          <div role="alert" style={{ ...box, maxWidth: 420, margin: '60px auto', textAlign: 'center' }}>
             <p style={{ fontSize: 40, margin: '0 0 10px' }}>🔒</p>
-            <p>Tu cuenta ({session.user.email}) no tiene acceso a este panel.</p>
+            <p>{MSG_SIN_ACCESO(session.user.email || '')}</p>
           </div>
-        ) : !data ? (
-          <p style={{ color: S.dim, textAlign: 'center', marginTop: 60 }}>Cargando…</p>
+        ) : !authOk && (panelErr || progreso?.fase === 'espera') ? (
+          <AvisoCarga
+            vista={panelErr || progreso?.vista || { kind: 'temporary' }}
+            box={box}
+            progreso={progreso}
+            restaurarFoco={focoUsuario.current}
+            onRetry={() => { focoUsuario.current = true; if (session) verificar(session.access_token); }}
+            onRelogin={() => supa.auth.signOut()}
+          />
+        ) : !authOk ? (
+            <p style={{ color: S.dim, textAlign: 'center', marginTop: 60 }}>Cargando…</p>
         ) : (
           <>
-            <nav style={{ display: 'flex', gap: 8, marginBottom: 18, flexWrap: 'wrap' }}>
+            <div className="admin-tabs" role="tablist">
               {(['titulares', 'pagos', 'ranking', 'registrados', 'moderacion', 'novedades'] as const).map((t) => (
-                <button key={t} onClick={() => setTab(t)}
+                <button key={t} onClick={() => irA(t)}
                   style={{ padding: '8px 16px', borderRadius: 100, border: `1px solid ${tab === t ? S.accent : S.border}`, background: tab === t ? 'rgba(0,230,118,0.12)' : 'transparent', color: tab === t ? S.accent : S.dim, fontWeight: 700, cursor: 'pointer' }}>
                   {t === 'titulares'
                     ? `🎯 Titulares`
@@ -293,15 +479,36 @@ export default function AdminPage() {
                     : t === 'ranking'
                     ? `⚽ Últimas 12 por confirmación`
                     : t === 'registrados'
-                    ? `👥 Registrados (${data.registrados.length})`
+                    ? `👥 Registrados${data ? ` (${data.registrados.length})` : ''}`
                     : t === 'novedades'
                     ? `📣 Novedades`
                     : `🛡️ Moderación${mod?.denuncias.length ? ` (${mod.denuncias.length})` : ''}`}
                 </button>
               ))}
-            </nav>
+            </div>
 
-            {tab === 'titulares' && data.lineup && (() => {
+            <div ref={contenidoRef} tabIndex={-1}>
+            {(panelErr || progreso?.fase === 'espera') && pestanaNecesitaPanelPesado(tab) && !data && (
+              <AvisoCarga
+                vista={panelErr || progreso?.vista || { kind: 'temporary' }}
+                box={box}
+                progreso={progreso}
+                restaurarFoco={focoUsuario.current}
+                onRetry={() => { focoUsuario.current = true; if (session) cargar(session.access_token); }}
+                onRelogin={() => supa.auth.signOut()}
+                onNovedades={tab === 'titulares' ? () => irA('novedades') : undefined}
+              />
+            )}
+
+            {tab === 'titulares' && !data && !panelErr && progreso?.fase !== 'espera' && (
+              <p style={{ color: S.dim, textAlign: 'center', marginTop: 40 }}>Cargando…</p>
+            )}
+
+            {tab === 'titulares' && data?.listas_incompletas && (
+              <p style={{ color: S.dim, fontSize: 13, margin: '0 0 12px' }}>{MSG_LISTA}</p>
+            )}
+
+            {tab === 'titulares' && data?.lineup && (() => {
               const L = data.lineup;
               const reglas = copiaReglasAdmin(Boolean(data.sancion_hasta_pagar));
               const titulares = L.jugadores.filter((j) => j.titular);
@@ -651,7 +858,11 @@ export default function AdminPage() {
               );
             })()}
 
-            {tab === 'ranking' && (
+            {tab === 'ranking' && !data && !panelErr && progreso?.fase !== 'espera' && (
+              <p style={{ color: S.dim, textAlign: 'center', marginTop: 40 }}>Cargando…</p>
+            )}
+
+            {tab === 'ranking' && data && (
               <section style={box}>
                 <p style={{ color: S.dim, fontSize: 13, marginTop: 0 }}>
                   Fechas: {data.fechas[data.fechas.length - 1]} → {data.fechas[0]} · ordenado por confirmaciones
@@ -692,7 +903,11 @@ export default function AdminPage() {
               </section>
             )}
 
-            {tab === 'registrados' && (
+            {tab === 'registrados' && !data && !panelErr && progreso?.fase !== 'espera' && (
+              <p style={{ color: S.dim, textAlign: 'center', marginTop: 40 }}>Cargando…</p>
+            )}
+
+            {tab === 'registrados' && data && (
               <section style={box}>
                 <div style={{ overflowX: 'auto' }}>
                   <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -715,11 +930,37 @@ export default function AdminPage() {
               </section>
             )}
 
-            {tab === 'novedades' && session && <Novedades token={session.access_token} />}
+            {tab === 'novedades' && session && verifyListoParaToken(verifyTok.current, session.access_token) && (
+              <Novedades
+                key={session.access_token}
+                token={session.access_token}
+                onForbidden={() => { setDenied(true); setAuthOk(false); }}
+                onRelogin={() => supa.auth.signOut()}
+              />
+            )}
 
-            {tab === 'pagos' && session && <Pagos token={session.access_token} />}
+            {tab === 'pagos' && session && verifyListoParaToken(verifyTok.current, session.access_token) && (
+              <Pagos
+                key={session.access_token}
+                token={session.access_token}
+                email={session.user.email}
+                onForbidden={() => { setDenied(true); setAuthOk(false); }}
+                onRelogin={() => supa.auth.signOut()}
+              />
+            )}
 
-            {tab === 'moderacion' && (
+            {tab === 'moderacion' && panelErr && !mod && (
+              <AvisoCarga
+                vista={panelErr}
+                box={box}
+                progreso={progreso}
+                restaurarFoco={focoUsuario.current}
+                onRetry={() => { focoUsuario.current = true; cargarModeracion(); }}
+                onRelogin={() => supa.auth.signOut()}
+              />
+            )}
+
+            {tab === 'moderacion' && !panelErr && (
               <section style={box}>
                 <p style={{ color: S.dim, fontSize: 13, marginTop: 0 }}>
                   Denuncias de los jugadores y cuentas suspendidas. Suspender no borra nada:
@@ -828,6 +1069,7 @@ export default function AdminPage() {
                 )}
               </section>
             )}
+            </div>
           </>
         )}
       </div>
