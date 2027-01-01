@@ -33,7 +33,7 @@ export function esFalloAuthTemporal(error: FalloAuth): boolean {
   if (error.name === 'AuthRetryableFetchError') return true;
   const status = error.status;
   if (status == null || status === 0) return true;
-  if (status === 408 || status === 425 || status >= 500) return true;
+  if (status === 408 || status === 425 || status === 429 || status >= 500) return true;
   if (typeof error.message === 'string' && MSG_RED.test(error.message) && status !== 401 && status !== 403) {
     return true;
   }
@@ -89,6 +89,30 @@ export const MSG_LIMITE = 'El servicio limitó el acceso por un momento. Intenta
 export const MSG_RELOGIN = 'Tu sesión expiró o no es válida. Vuelve a iniciar sesión.';
 export const MSG_PUBLICAR =
   'No se pudo confirmar la publicación. Revisa la lista antes de volver a publicar: si ya aparece, no la publiques de nuevo.';
+export const MSG_NOTICIAS = 'No pudimos cargar las noticias.';
+export const MSG_PUBLICAR_OTRA_VEZ = 'Ya revisé la lista, publicar igual';
+
+export function textoEsperaReintento(segundos: number, intento: number): string {
+  return `Volveremos a intentar en ${segundos} segundos (intento ${intento} de 2).`;
+}
+
+/** Candado sincrónico: el segundo llamado concurrente no entra. */
+export function crearLockSincrono() {
+  let ocupado = false;
+  return {
+    tomar(): boolean {
+      if (ocupado) return false;
+      ocupado = true;
+      return true;
+    },
+    soltar() { ocupado = false; },
+    ocupado() { return ocupado; },
+  };
+}
+
+export function simHabilitada(env: { VERCEL_ENV?: string; NODE_ENV?: string } = process.env): boolean {
+  return env.VERCEL_ENV === 'preview' || env.NODE_ENV === 'development';
+}
 
 function header(headers: HeadersLike | null | undefined, name: string): string | null {
   if (!headers) return null;

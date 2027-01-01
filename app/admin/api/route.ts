@@ -33,16 +33,13 @@ export async function GET(req: NextRequest) {
 
   if (panel.error) return respuestaErrorDb(panel.error);
   if (lineup.error) return respuestaErrorDb(lineup.error);
-  if (miembros.error) return respuestaErrorDb(miembros.error);
 
-  // Los que se bajaron (declined): no son banca ni aseguran cupo
+  // Los que se bajaron (declined): no son banca ni aseguran cupo.
+  // Si members o bajados fallan, se ignora y queda la lista vacía (Titulares sigue).
   const matchId = (lineup.data as any)?.match?.id;
-  let bajados: unknown[] = [];
-  if (matchId) {
-    const baj = await service.rpc('admin_lineup_bajados', { p_match_id: matchId });
-    if (baj.error) return respuestaErrorDb(baj.error);
-    bajados = baj.data || [];
-  }
+  const bajados = matchId
+    ? (await service.rpc('admin_lineup_bajados', { p_match_id: matchId })).data || []
+    : [];
 
   return NextResponse.json({
     ...panel.data,

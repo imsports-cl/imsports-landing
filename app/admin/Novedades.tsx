@@ -4,13 +4,17 @@
  * auspiciadores. Al publicar una noticia, la base manda push a todos
  * (trigger tr_news_notify) — el panel solo crea la fila.
  */
-import { useEffect, useState } from 'react';
-import { adminGet, urlAdmin } from './cargar';
+import { useEffect, useRef, useState } from 'react';
+import { adminGet, crearControlCarga, urlAdmin, type ProgresoCarga } from './cargar';
 import {
   MSG_LIMITE,
+  MSG_NOTICIAS,
   MSG_PUBLICAR,
+  MSG_PUBLICAR_OTRA_VEZ,
   MSG_RELOGIN,
   MSG_TEMPORAL,
+  crearLockSincrono,
+  textoEsperaReintento,
   type VistaError,
 } from '../../lib/admin/errores';
 
@@ -41,7 +45,9 @@ const btn = (primary = false): React.CSSProperties => ({
 });
 const fecha = (iso: string) => new Date(iso).toLocaleString('es-CL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
-export default function Novedades({ token, onForbidden }: { token: string; onForbidden?: () => void }) {
+export default function Novedades({
+  token, onForbidden, onRelogin,
+}: { token: string; onForbidden?: () => void; onRelogin?: () => void }) {
   const [noticias, setNoticias] = useState<Noticia[] | null>(null);
   const [ausp, setAusp] = useState<Auspiciador[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -49,16 +55,28 @@ export default function Novedades({ token, onForbidden }: { token: string; onFor
   const [a, setA] = useState({ name: '', tagline: '', logo_url: '', link_url: '', sort_order: 0, starts_at: '', ends_at: '' });
   const [cargaErr, setCargaErr] = useState<VistaError | null>(null);
   const [avisoPublicar, setAvisoPublicar] = useState('');
+  const [reintentoPublicar, setReintentoPublicar] = useState(false);
+  const [progreso, setProgreso] = useState<ProgresoCarga | null>(null);
+  const lockPub = useRef(crearLockSincrono());
+  const controlCarga = useRef(crearControlCarga());
+  const listaRef = useRef<HTMLHeadingElement>(null);
 
   const cargar = async () => {
+    if (controlCarga.current.enCurso()) {
+      controlCarga.current.adelantar();
+      return;
+    }
     const r = await adminGet<{ noticias: Noticia[]; auspiciadores: Auspiciador[] }>(
       urlAdmin('/admin/api/novedades'),
       token,
+      { control: controlCarga.current, onProgreso: setProgreso },
     );
+    setProgreso(null);
     if (r.ok && r.data) {
       setNoticias(r.data.noticias);
       setAusp(r.data.auspiciadores);
       setCargaErr(null);
+      queueMicrotask(() => listaRef.current?.focus());
       return;
     }
     if (r.vista.kind === 'forbidden') { onForbidden?.(); return; }
@@ -79,6 +97,7 @@ export default function Novedades({ token, onForbidden }: { token: string; onFor
       if (!r.ok) {
         if (payload.action === 'news_create') {
           setAvisoPublicar(MSG_PUBLICAR);
+          setReintentoPublicar(true);
           await cargar();
           return false;
         }
@@ -86,11 +105,13 @@ export default function Novedades({ token, onForbidden }: { token: string; onFor
         return false;
       }
       setAvisoPublicar('');
+      setReintentoPublicar(false);
       await cargar();
       return true;
     } catch {
       if (payload.action === 'news_create') {
         setAvisoPublicar(MSG_PUBLICAR);
+        setReintentoPublicar(true);
         await cargar();
         return false;
       }
@@ -100,12 +121,19 @@ export default function Novedades({ token, onForbidden }: { token: string; onFor
   };
 
   const publicar = async () => {
-    if (!n.title.trim()) { alert('Falta el título'); return; }
-    const msg = n.notify
-      ? `Se publica "${n.title}" y se manda una notificación push a todos los usuarios. ¿Continuar?`
-      : `Se publica "${n.title}" sin notificación. ¿Continuar?`;
-    if (await post({ action: 'news_create', ...n }, 'nueva', msg)) {
-      setN({ title: '', body: '', image_url: '', link_url: '', link_label: '', pinned: false, notify: true });
+    if (!lockPub.current.tomar()) return;
+    try {
+      if (!n.title.trim()) { alert('Falta el título'); return; }
+      const msg = reintentoPublicar
+        ? `${MSG_PUBLICAR} ¿Ya revisaste la lista y querés publicar igual?`
+        : n.notify
+          ? `Se publica "${n.title}" y se manda una notificación push a todos los usuarios. ¿Continuar?`
+          : `Se publica "${n.title}" sin notificación. ¿Continuar?`;
+      if (await post({ action: 'news_create', ...n }, 'nueva', msg)) {
+        setN({ title: '', body: '', image_url: '', link_url: '', link_label: '', pinned: false, notify: true });
+      }
+    } finally {
+      lockPub.current.soltar();
     }
   };
 
@@ -121,23 +149,34 @@ export default function Novedades({ token, onForbidden }: { token: string; onFor
   const textoCarga = cargaErr?.kind === 'rate_limited' ? MSG_LIMITE
     : cargaErr?.kind === 'unauthenticated' ? MSG_RELOGIN
     : MSG_TEMPORAL;
+  const ocupadoCarga = Boolean(progreso);
 
   return (
     <>
       {cargaErr && (
-        <section style={{ ...box, textAlign: 'center' }}>
+        <section role="alert" style={{ ...box, textAlign: 'center' }}>
           <p style={{ margin: '0 0 14px' }}>{textoCarga}</p>
-          <button
-            onClick={() => cargar()}
-            style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: 'pointer' }}
-          >
-            Reintentar
-          </button>
-        </section>
-      )}
-      {avisoPublicar && (
-        <section style={{ ...box, borderColor: '#B7791F', background: 'rgba(183,121,31,0.08)' }}>
-          <p style={{ margin: 0, color: '#F6C453', fontSize: 14 }}>{avisoPublicar}</p>
+          {progreso?.fase === 'espera' && (
+            <p style={{ color: S.dim, fontSize: 13, margin: '0 0 12px' }}>
+              {textoEsperaReintento(progreso.segundos, progreso.intento)}
+            </p>
+          )}
+          {cargaErr.kind === 'unauthenticated' ? (
+            <button
+              onClick={() => onRelogin?.()}
+              style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: 'pointer' }}
+            >
+              Iniciar sesión
+            </button>
+          ) : (
+            <button
+              onClick={() => cargar()}
+              disabled={progreso?.fase === 'request'}
+              style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: progreso?.fase === 'request' ? 'default' : 'pointer', opacity: progreso?.fase === 'request' ? 0.7 : 1 }}
+            >
+              {ocupadoCarga ? 'Reintentando…' : 'Reintentar'}
+            </button>
+          )}
         </section>
       )}
       <section style={box}>
@@ -156,12 +195,17 @@ export default function Novedades({ token, onForbidden }: { token: string; onFor
           <label><input type="checkbox" checked={n.notify} onChange={(e) => setN({ ...n, notify: e.target.checked })} /> Notificar a todos (push)</label>
           <label><input type="checkbox" checked={n.pinned} onChange={(e) => setN({ ...n, pinned: e.target.checked })} /> Fijar arriba</label>
         </div>
-        <button style={btn(true)} disabled={busy === 'nueva'} onClick={publicar}>{busy === 'nueva' ? 'Publicando…' : 'Publicar'}</button>
+        {avisoPublicar && (
+          <p role="alert" style={{ margin: '0 0 10px', color: '#F6C453', fontSize: 14 }}>{avisoPublicar}</p>
+        )}
+        <button style={btn(true)} disabled={busy === 'nueva'} onClick={publicar}>
+          {busy === 'nueva' ? 'Publicando…' : reintentoPublicar ? MSG_PUBLICAR_OTRA_VEZ : 'Publicar'}
+        </button>
       </section>
 
       <section style={box}>
-        <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>Noticias publicadas {noticias ? `(${noticias.length})` : ''}</h3>
-        {!noticias ? <p style={{ color: S.dim }}>Cargando…</p> : noticias.length === 0 ? <p style={{ color: S.dim }}>Aún no hay noticias.</p> : (
+        <h3 ref={listaRef} tabIndex={-1} style={{ margin: '0 0 12px', fontSize: 16 }}>Noticias publicadas {noticias ? `(${noticias.length})` : ''}</h3>
+        {cargaErr && !noticias ? <p style={{ color: S.dim }}>{MSG_NOTICIAS}</p> : !noticias ? <p style={{ color: S.dim }}>Cargando…</p> : noticias.length === 0 ? <p style={{ color: S.dim }}>Aún no hay noticias.</p> : (
           noticias.map((x) => (
             <div key={x.id} style={{ border: `1px solid ${S.border}`, borderRadius: 12, padding: 14, marginBottom: 10, background: '#0F0F0F', opacity: x.is_active ? 1 : 0.55 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>

@@ -5,13 +5,13 @@
  * Acceso: solo emails en la allowlist del API (/admin/api).
  * Login con Google o email+clave (cuentas de la app).
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Novedades from './Novedades';
 import Pagos from './Pagos';
 import { CONFIRMACION_MARCAR_PAGADO, textoFechasPendientes } from '../../lib/cierre/fechas';
 import { copiaReglasAdmin, type Fragmento } from './copia-reglas';
 import { createClient, type Session } from '@supabase/supabase-js';
-import { adminGet, urlAdmin } from './cargar';
+import { adminGet, crearControlCarga, urlAdmin, type ProgresoCarga } from './cargar';
 import {
   MSG_LIMITE,
   MSG_RELOGIN,
@@ -19,6 +19,7 @@ import {
   MSG_TEMPORAL,
   pestanaDesdeQuery,
   pestanaNecesitaPanelPesado,
+  textoEsperaReintento,
   type VistaError,
 } from '../../lib/admin/errores';
 
@@ -109,27 +110,47 @@ const S = {
 };
 
 function ErrorPanel({
-  vista, box, onRetry, onRelogin,
+  vista, box, onRetry, onRelogin, onNovedades, progreso,
 }: {
   vista: VistaError;
   box: React.CSSProperties;
   onRetry: () => void;
   onRelogin: () => void;
+  onNovedades?: () => void;
+  progreso?: ProgresoCarga | null;
 }) {
   const texto = vista.kind === 'rate_limited' ? MSG_LIMITE
     : vista.kind === 'unauthenticated' ? MSG_RELOGIN
     : MSG_TEMPORAL;
+  const enRequest = progreso?.fase === 'request';
+  const ocupado = Boolean(progreso);
   return (
-    <div style={{ ...box, maxWidth: 460, margin: '40px auto', textAlign: 'center' }}>
+    <div role="alert" style={{ ...box, maxWidth: 460, margin: '40px auto', textAlign: 'center' }}>
       <p style={{ margin: '0 0 16px' }}>{texto}</p>
+      {progreso?.fase === 'espera' && (
+        <p style={{ color: S.dim, fontSize: 13, margin: '0 0 12px' }}>
+          {textoEsperaReintento(progreso.segundos, progreso.intento)}
+        </p>
+      )}
       {vista.kind === 'unauthenticated' ? (
         <button onClick={onRelogin} style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: 'pointer' }}>
           Iniciar sesión
         </button>
       ) : (
-        <button onClick={onRetry} style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: 'pointer' }}>
-          Reintentar
+        <button
+          onClick={onRetry}
+          disabled={enRequest}
+          style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: enRequest ? 'default' : 'pointer', opacity: enRequest ? 0.7 : 1 }}
+        >
+          {ocupado ? 'Reintentando…' : 'Reintentar'}
         </button>
+      )}
+      {onNovedades && (
+        <div style={{ marginTop: 12 }}>
+          <button onClick={onNovedades} style={{ background: 'none', border: `1px solid ${S.border}`, color: S.accent, borderRadius: 10, padding: '8px 14px', fontWeight: 700, cursor: 'pointer' }}>
+            Ir a Novedades
+          </button>
+        </div>
       )}
     </div>
   );
@@ -157,6 +178,12 @@ export default function AdminPage() {
   // Form "pierde cupo"
   const [sancUser, setSancUser] = useState('');
   const [sancMotivo, setSancMotivo] = useState('atraso');
+  const [progreso, setProgreso] = useState<ProgresoCarga | null>(null);
+  const verifyTok = useRef<string | null>(null);
+  const controlVerify = useRef(crearControlCarga());
+  const controlPanel = useRef(crearControlCarga());
+  const tituloRef = useRef<HTMLHeadingElement>(null);
+  const contenidoRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     supa.auth.getSession().then(({ data: { session } }) => { setSession(session); setReady(true); });
@@ -185,11 +212,21 @@ export default function AdminPage() {
   };
 
   const verificar = async (tok: string) => {
-    const r = await adminGet(urlAdmin('/admin/api/verify'), tok);
+    if (controlVerify.current.enCurso()) {
+      controlVerify.current.adelantar();
+      return false;
+    }
+    const r = await adminGet(urlAdmin('/admin/api/verify'), tok, {
+      control: controlVerify.current,
+      onProgreso: setProgreso,
+    });
+    setProgreso(null);
     if (r.ok) {
       setDenied(false);
       setAuthOk(true);
       setPanelErr(null);
+      verifyTok.current = tok;
+      queueMicrotask(() => tituloRef.current?.focus());
       return true;
     }
     setAuthOk(false);
@@ -198,11 +235,20 @@ export default function AdminPage() {
   };
 
   const cargar = async (tok: string, n = cupos) => {
-    const r = await adminGet<PanelData>(urlAdmin(`/admin/api?cupos=${n}`), tok);
+    if (controlPanel.current.enCurso()) {
+      controlPanel.current.adelantar();
+      return;
+    }
+    const r = await adminGet<PanelData>(urlAdmin(`/admin/api?cupos=${n}`), tok, {
+      control: controlPanel.current,
+      onProgreso: setProgreso,
+    });
+    setProgreso(null);
     if (r.ok && r.data) {
       setData(r.data);
       setPanelErr(null);
       setDenied(false);
+      queueMicrotask(() => contenidoRef.current?.focus());
       return;
     }
     if (r.vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); setData(null); return; }
@@ -213,17 +259,14 @@ export default function AdminPage() {
   useEffect(() => {
     if (!session) {
       setData(null); setDenied(false); setAuthOk(false); setPanelErr(null);
+      verifyTok.current = null;
       return;
     }
     if (!tabReady) return;
-    let cancel = false;
-    (async () => {
-      await verificar(session.access_token);
-      if (cancel) return;
-    })();
-    return () => { cancel = true; };
+    if (verifyTok.current === session.access_token) return;
+    verificar(session.access_token);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, tabReady]);
+  }, [session?.access_token, tabReady]);
 
   useEffect(() => {
     if (!session || !authOk || !tabReady) return;
@@ -342,13 +385,13 @@ export default function AdminPage() {
   return (
     <main style={{ minHeight: '100vh', background: S.bg, color: S.text, fontFamily: 'Inter, -apple-system, sans-serif', padding: '32px 16px' }}>
       <div style={{ maxWidth: 900, margin: '0 auto' }}>
-        <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div style={{ width: 36, height: 36, background: S.accent, color: '#0A0A0A', borderRadius: 9, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}>IM</div>
-            <h1 style={{ fontSize: 20, fontWeight: 800, margin: 0 }}>Panel Admin · Galletas + Ibáñez</h1>
+        <header className="admin-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <div style={{ width: 36, height: 36, background: S.accent, color: '#0A0A0A', borderRadius: 9, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, flexShrink: 0 }}>IM</div>
+            <h1 ref={tituloRef} tabIndex={-1} style={{ fontSize: 20, fontWeight: 800, margin: 0 }}>Panel Admin · Galletas + Ibáñez</h1>
           </div>
           {session && (
-            <button onClick={() => supa.auth.signOut()} style={{ background: 'none', border: `1px solid ${S.border}`, color: S.dim, borderRadius: 8, padding: '6px 12px', cursor: 'pointer' }}>
+            <button className="admin-header-salir" onClick={() => supa.auth.signOut()} style={{ background: 'none', border: `1px solid ${S.border}`, color: S.dim, borderRadius: 8, padding: '6px 12px', cursor: 'pointer' }}>
               Salir
             </button>
           )}
@@ -372,7 +415,7 @@ export default function AdminPage() {
             </form>
           </div>
         ) : denied ? (
-          <div style={{ ...box, maxWidth: 420, margin: '60px auto', textAlign: 'center' }}>
+          <div role="alert" style={{ ...box, maxWidth: 420, margin: '60px auto', textAlign: 'center' }}>
             <p style={{ fontSize: 40, margin: '0 0 10px' }}>🔒</p>
             <p>{MSG_SIN_ACCESO(session.user.email || '')}</p>
           </div>
@@ -380,14 +423,21 @@ export default function AdminPage() {
           <ErrorPanel
             vista={panelErr}
             box={box}
+            progreso={progreso}
             onRetry={() => session && verificar(session.access_token)}
             onRelogin={() => supa.auth.signOut()}
           />
         ) : !authOk ? (
-          <p style={{ color: S.dim, textAlign: 'center', marginTop: 60 }}>Cargando…</p>
+          progreso?.fase === 'espera' ? (
+            <p role="status" style={{ color: S.dim, textAlign: 'center', marginTop: 60 }}>
+              {textoEsperaReintento(progreso.segundos, progreso.intento)}
+            </p>
+          ) : (
+            <p style={{ color: S.dim, textAlign: 'center', marginTop: 60 }}>Cargando…</p>
+          )
         ) : (
           <>
-            <nav style={{ display: 'flex', gap: 8, marginBottom: 18, flexWrap: 'wrap' }}>
+            <div className="admin-tabs" role="tablist">
               {(['titulares', 'pagos', 'ranking', 'registrados', 'moderacion', 'novedades'] as const).map((t) => (
                 <button key={t} onClick={() => irA(t)}
                   style={{ padding: '8px 16px', borderRadius: 100, border: `1px solid ${tab === t ? S.accent : S.border}`, background: tab === t ? 'rgba(0,230,118,0.12)' : 'transparent', color: tab === t ? S.accent : S.dim, fontWeight: 700, cursor: 'pointer' }}>
@@ -404,14 +454,17 @@ export default function AdminPage() {
                     : `🛡️ Moderación${mod?.denuncias.length ? ` (${mod.denuncias.length})` : ''}`}
                 </button>
               ))}
-            </nav>
+            </div>
 
+            <div ref={contenidoRef} tabIndex={-1}>
             {panelErr && pestanaNecesitaPanelPesado(tab) && !data && (
               <ErrorPanel
                 vista={panelErr}
                 box={box}
+                progreso={progreso}
                 onRetry={() => session && cargar(session.access_token)}
                 onRelogin={() => supa.auth.signOut()}
+                onNovedades={tab === 'titulares' ? () => irA('novedades') : undefined}
               />
             )}
 
@@ -845,15 +898,24 @@ export default function AdminPage() {
               <Novedades
                 token={session.access_token}
                 onForbidden={() => { setDenied(true); setAuthOk(false); }}
+                onRelogin={() => supa.auth.signOut()}
               />
             )}
 
-            {tab === 'pagos' && session && <Pagos token={session.access_token} />}
+            {tab === 'pagos' && session && (
+              <Pagos
+                token={session.access_token}
+                email={session.user.email}
+                onForbidden={() => { setDenied(true); setAuthOk(false); }}
+                onRelogin={() => supa.auth.signOut()}
+              />
+            )}
 
             {tab === 'moderacion' && panelErr && !mod && (
               <ErrorPanel
                 vista={panelErr}
                 box={box}
+                progreso={progreso}
                 onRetry={() => cargarModeracion()}
                 onRelogin={() => supa.auth.signOut()}
               />
@@ -968,6 +1030,7 @@ export default function AdminPage() {
                 )}
               </section>
             )}
+            </div>
           </>
         )}
       </div>

@@ -31,13 +31,14 @@ test('token inválido (401/403 de Auth) → unauthenticated, no admin_forbidden'
   }
 });
 
-test('Auth por red, timeout o 5xx → 503 auth_unavailable', () => {
+test('Auth por red, timeout, 429 o 5xx → 503 auth_unavailable', () => {
   const casos = [
     { name: 'AuthRetryableFetchError', status: 0, message: 'Failed to fetch' },
     { name: 'AuthApiError', status: 503, message: 'upstream' },
     { name: 'AuthApiError', status: 500, message: 'internal' },
     { status: undefined, message: 'fetch failed' },
     { name: 'AuthApiError', status: 408, message: 'timeout' },
+    { name: 'AuthApiError', status: 429, message: 'rate limit' },
   ];
   for (const error of casos) {
     const r = clasificarAuth({ token: 'jwt', error, user: null });

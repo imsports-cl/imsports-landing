@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { NextRequest } from 'next/server';
 import { requireAdmin, respuestaErrorDb, simularFalloPreview } from '../../lib/admin/require-admin';
+import { simHabilitada } from '../../lib/admin/errores';
 
 test('requireAdmin sin token → 401 unauthenticated', async () => {
   const req = new NextRequest('http://localhost/admin/api');
@@ -23,15 +24,25 @@ test('respuestaErrorDb no expone el mensaje de Postgres', async () => {
   assert.equal(JSON.stringify(body).includes('postgres'), false);
 });
 
-test('simulación de preview no corre si VERCEL_ENV=production', () => {
-  const prev = process.env.VERCEL_ENV;
-  process.env.VERCEL_ENV = 'production';
+test('simulación queda apagada salvo preview exacto o development', () => {
+  assert.equal(simHabilitada({ VERCEL_ENV: 'production', NODE_ENV: 'production' }), false);
+  assert.equal(simHabilitada({ NODE_ENV: 'test' }), false);
+  assert.equal(simHabilitada({}), false);
+  assert.equal(simHabilitada({ VERCEL_ENV: 'preview', NODE_ENV: 'production' }), true);
+  assert.equal(simHabilitada({ NODE_ENV: 'development' }), true);
+
+  const prevV = process.env.VERCEL_ENV;
+  const req = new NextRequest('http://localhost/admin/api?sim=57014');
   try {
-    const req = new NextRequest('http://localhost/admin/api?sim=57014');
-    assert.equal(simularFalloPreview(req), null);
+    process.env.VERCEL_ENV = 'production';
+    if (process.env.NODE_ENV !== 'development') {
+      assert.equal(simularFalloPreview(req), null);
+    }
+    process.env.VERCEL_ENV = 'preview';
+    assert.ok(simularFalloPreview(req));
   } finally {
-    if (prev === undefined) delete process.env.VERCEL_ENV;
-    else process.env.VERCEL_ENV = prev;
+    if (prevV === undefined) delete process.env.VERCEL_ENV;
+    else process.env.VERCEL_ENV = prevV;
   }
 });
 

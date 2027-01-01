@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CONFIRMACION_MARCAR_PAGADO, textoFechasPendientes } from '../../lib/cierre/fechas';
 import { DIAS_VENTANA, horaClt } from '../../lib/mp/tiempo';
 import { adminGet, urlAdmin } from './cargar';
-import { MSG_LIMITE, MSG_TEMPORAL } from '../../lib/admin/errores';
+import { MSG_LIMITE, MSG_RELOGIN, MSG_TEMPORAL } from '../../lib/admin/errores';
 
 const S = {
   card: '#161616', border: '#2A2A2A', accent: '#00E676', text: '#FFFFFF', dim: '#9A9A9A', red: '#FF8A8A', warn: '#F6C453',
@@ -74,7 +74,9 @@ const MOTIVO: Record<string, string> = {
 };
 const VIA: Record<string, string> = { alias: 'mapeo manual', email: 'correo', nombre: 'nombre' };
 
-export default function Pagos({ token }: { token: string }) {
+export default function Pagos({
+  token, email, onForbidden, onRelogin,
+}: { token: string; email?: string | null; onForbidden?: () => void; onRelogin?: () => void }) {
   const [matchId, setMatchId] = useState<string>('');
   const [d, setD] = useState<Datos | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -99,6 +101,12 @@ export default function Pagos({ token }: { token: string }) {
       );
       if (mio !== reqId.current) return;
       if (!r.ok || !r.data) {
+        if (r.vista.kind === 'forbidden') { onForbidden?.(); return; }
+        if (r.vista.kind === 'unauthenticated') {
+          setErr(MSG_RELOGIN);
+          setMensajeStale(true);
+          return;
+        }
         setErr(r.vista.kind === 'rate_limited' ? MSG_LIMITE : MSG_TEMPORAL);
         setMensajeStale(true);
         return;
@@ -223,7 +231,16 @@ export default function Pagos({ token }: { token: string }) {
   const sel: React.CSSProperties = { background: '#0F0F0F', color: S.text, border: `1px solid ${S.border}`, borderRadius: 8, padding: '6px 10px' };
   const btn = (color: string): React.CSSProperties => ({ background: 'none', border: `1px solid ${color}`, color, borderRadius: 8, padding: '4px 10px', cursor: 'pointer', fontSize: 12 });
 
-  if (err && !d) return <section style={box}><p role="alert" style={{ color: S.red, margin: 0 }}>{err}</p></section>;
+  if (err && !d) return (
+    <section style={box}>
+      <p role="alert" style={{ color: S.red, margin: 0 }}>{err}</p>
+      {err === MSG_RELOGIN && (
+        <button onClick={() => onRelogin?.()} style={{ marginTop: 12, background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 8, padding: '8px 14px', fontWeight: 800, cursor: 'pointer' }}>
+          Iniciar sesión
+        </button>
+      )}
+    </section>
+  );
   if (!d) return <p style={{ color: S.dim, textAlign: 'center', marginTop: 40 }}>Cargando pagos…</p>;
 
   return (

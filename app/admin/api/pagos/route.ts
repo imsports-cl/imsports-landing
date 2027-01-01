@@ -61,15 +61,27 @@ async function extraDeudas(d: ReturnType<typeof deps>) {
   }
 }
 
+function codigoFalloPagos(status: number): 'unauthenticated' | 'admin_forbidden' | 'auth_unavailable' | 'db_timeout' | 'server_error' {
+  if (status === 401) return 'unauthenticated';
+  if (status === 403) return 'admin_forbidden';
+  if (status === 503) return 'auth_unavailable';
+  return 'server_error';
+}
+
 function fallo(e: unknown) {
-  if (e instanceof ErrorPagos) return NextResponse.json({ error: e.message }, { status: e.status });
-  if (e instanceof MpNoConfigurado) return NextResponse.json({ error: e.message }, { status: 503 });
+  if (e instanceof ErrorPagos) {
+    return NextResponse.json({ error: e.message, code: codigoFalloPagos(e.status) }, { status: e.status });
+  }
+  if (e instanceof MpNoConfigurado) {
+    return NextResponse.json({ error: e.message, code: 'server_error' }, { status: 503 });
+  }
   if (e instanceof MpError) {
     console.error('[admin/pagos] MercadoPago', e.status); // solo el status, nunca headers ni token
-    return NextResponse.json({ error: `MercadoPago no respondió bien (${e.status})` }, { status: 502 });
+    return NextResponse.json({ error: `MercadoPago no respondió bien (${e.status})`, code: 'server_error' }, { status: 502 });
   }
   console.error('[admin/pagos]', (e as any)?.message ?? 'error');
-  return NextResponse.json({ error: 'error interno' }, { status: 500 });
+  const code = String((e as any)?.code ?? '') === '57014' ? 'db_timeout' : 'server_error';
+  return NextResponse.json({ error: 'error interno', code }, { status: 500 });
 }
 
 export async function GET(req: NextRequest) {

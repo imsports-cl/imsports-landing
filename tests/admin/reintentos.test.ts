@@ -7,7 +7,8 @@ import {
   MAX_REINTENTOS_GET,
   TOPE_RETRY_AFTER_MS,
 } from '../../lib/admin/errores';
-import { adminGet } from '../../app/admin/cargar';
+import { adminGet, crearControlCarga } from '../../app/admin/cargar';
+import { crearLockSincrono, textoEsperaReintento } from '../../lib/admin/errores';
 
 function hdrs(map: Record<string, string>) {
   return { get: (n: string) => map[n] ?? map[n.toLowerCase()] ?? null };
@@ -102,4 +103,62 @@ test('adminGet no reintenta 401 ni admin_forbidden', async () => {
 
 test('adminGet no reintenta un POST (el helper de GET no se usa; la política lo niega)', () => {
   assert.equal(debeReintentar({ method: 'POST', status: 502, intento: 0 }), false);
+});
+
+test('el contador de espera dice intento X de 2', () => {
+  assert.equal(textoEsperaReintento(5, 1), 'Volveremos a intentar en 5 segundos (intento 1 de 2).');
+  assert.equal(textoEsperaReintento(15, 2), 'Volveremos a intentar en 15 segundos (intento 2 de 2).');
+});
+
+test('adminGet informa el intento durante la espera y no duplica requests', async () => {
+  const progresos: { fase: string; intento: number }[] = [];
+  let fetches = 0;
+  let liberar: (() => void) | null = null;
+  const fetchImpl = (async () => {
+    fetches += 1;
+    return new Response(JSON.stringify({ code: 'auth_unavailable' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+
+  const control = crearControlCarga();
+  const p1 = adminGet('/admin/api/verify', 'tok', {
+    fetchImpl,
+    control,
+    random: () => 0,
+    onProgreso: (p) => { progresos.push({ fase: p.fase, intento: p.intento }); },
+    sleepImpl: (ms) => new Promise((resolve) => {
+      liberar = resolve;
+      void ms;
+    }),
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fetches, 1);
+  const p2 = adminGet('/admin/api/verify', 'tok', { fetchImpl, control });
+  assert.equal(fetches, 1);
+  assert.equal(control.enCurso(), true);
+  void p2;
+  assert.ok(progresos.some((p) => p.fase === 'espera' && p.intento === 1));
+
+  // Adelantar el reintento agendado: no abre una request paralela extra al toque,
+  // pero sí dispara el siguiente intento de la misma carga.
+  control.adelantar();
+  liberar?.();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fetches, 2);
+  control.adelantar();
+  liberar?.();
+  const fin = await p1;
+  assert.equal(fin.ok, false);
+  assert.equal(fetches, 3);
+});
+
+test('doble clic en Publicar: el lock sincrónico solo deja pasar uno', () => {
+  const lock = crearLockSincrono();
+  assert.equal(lock.tomar(), true);
+  assert.equal(lock.tomar(), false);
+  lock.soltar();
+  assert.equal(lock.tomar(), true);
 });

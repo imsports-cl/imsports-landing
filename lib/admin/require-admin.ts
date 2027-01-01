@@ -4,7 +4,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient, type User } from '@supabase/supabase-js';
-import { clasificarAuth, type CodigoAdmin } from './errores';
+import { clasificarAuth, simHabilitada, type CodigoAdmin } from './errores';
 
 const ANON_KEY =
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
@@ -19,9 +19,9 @@ export function respuestaErrorDb(err: { code?: string | number | null } | null |
   return NextResponse.json({ code }, { status: 500 });
 }
 
-/** Simulación de fallos solo fuera de producción (preview / local). */
+/** Simulación cerrada por defecto: solo preview exacto o development. */
 export function simularFalloPreview(req: NextRequest): NextResponse | null {
-  if (process.env.VERCEL_ENV === 'production') return null;
+  if (!simHabilitada()) return null;
   const sim = (req.nextUrl.searchParams.get('sim') || '').toLowerCase();
   if (!sim) return null;
   if (sim === '503' || sim === 'auth_unavailable') {

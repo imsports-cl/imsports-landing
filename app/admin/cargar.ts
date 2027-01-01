@@ -22,6 +22,32 @@ export function urlAdmin(path: string): string {
   return path.includes('?') ? `${path}&sim=${encodeURIComponent(sim)}` : `${path}?sim=${encodeURIComponent(sim)}`;
 }
 
+export type ProgresoCarga = {
+  fase: 'request' | 'espera';
+  intento: number; // 1 o 2 durante la espera del reintento
+  segundos: number;
+};
+
+export type ControlCarga = {
+  adelantar: () => void;
+  enCurso: () => boolean;
+};
+
+export function crearControlCarga(): ControlCarga & {
+  _ocupado: boolean;
+  _adelantar: (() => void) | null;
+  _promesa: Promise<CargaResult<any>> | null;
+} {
+  const c = {
+    _ocupado: false,
+    _adelantar: null as (() => void) | null,
+    _promesa: null as Promise<CargaResult<any>> | null,
+    adelantar() { c._adelantar?.(); },
+    enCurso() { return c._ocupado; },
+  };
+  return c;
+}
+
 export type CargaResult<T> = {
   ok: boolean;
   data?: T;
@@ -57,15 +83,89 @@ export async function adminGet<T = any>(
     sleepImpl?: (ms: number) => Promise<void>;
     random?: () => number;
     now?: () => number;
+    onProgreso?: (p: ProgresoCarga) => void;
+    control?: ReturnType<typeof crearControlCarga>;
+  },
+): Promise<CargaResult<T>> {
+  const control = opts?.control;
+  if (control?._promesa) {
+    control.adelantar();
+    return control._promesa as Promise<CargaResult<T>>;
+  }
+
+  const correr = ejecutarGet<T>(url, token, opts);
+  if (control) {
+    control._ocupado = true;
+    control._promesa = correr.finally(() => {
+      control._ocupado = false;
+      control._promesa = null;
+      control._adelantar = null;
+    });
+    return control._promesa as Promise<CargaResult<T>>;
+  }
+  return correr;
+}
+
+async function esperarReintento(
+  ms: number,
+  onTick: (segundos: number) => void,
+  control: ReturnType<typeof crearControlCarga> | undefined,
+  sleepImpl?: (ms: number) => Promise<void>,
+) {
+  if (sleepImpl) {
+    onTick(Math.max(1, Math.ceil(ms / 1000)));
+    let adelantado = false;
+    await Promise.race([
+      sleepImpl(ms),
+      new Promise<void>((resolve) => {
+        if (!control) return;
+        control._adelantar = () => { adelantado = true; resolve(); };
+      }),
+    ]);
+    if (control) control._adelantar = null;
+    return adelantado;
+  }
+
+  const fin = Date.now() + ms;
+  await new Promise<void>((resolve) => {
+    let id: ReturnType<typeof setInterval> | null = null;
+    const terminar = () => {
+      if (id) clearInterval(id);
+      if (control) control._adelantar = null;
+      resolve();
+    };
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((fin - Date.now()) / 1000));
+      onTick(left);
+      if (left <= 0) terminar();
+    };
+    if (control) control._adelantar = terminar;
+    tick();
+    id = setInterval(tick, 250);
+  });
+}
+
+async function ejecutarGet<T>(
+  url: string,
+  token: string,
+  opts?: {
+    fetchImpl?: FetchLike;
+    sleepImpl?: (ms: number) => Promise<void>;
+    random?: () => number;
+    now?: () => number;
+    onProgreso?: (p: ProgresoCarga) => void;
+    control?: ReturnType<typeof crearControlCarga>;
   },
 ): Promise<CargaResult<T>> {
   const fetchImpl = opts?.fetchImpl ?? fetch;
-  const sleepImpl = opts?.sleepImpl ?? sleep;
+  const sleepImpl = opts?.sleepImpl;
   const random = opts?.random ?? Math.random;
   const now = opts?.now ?? Date.now;
+  const control = opts?.control;
 
   let intento = 0;
   while (true) {
+    opts?.onProgreso?.({ fase: 'request', intento: intento + 1, segundos: 0 });
     let status: number | null = null;
     let code: string | null = null;
     let headers: Headers | null = null;
@@ -104,7 +204,14 @@ export async function adminGet<T = any>(
     if (!reintentar) return fail;
 
     const retryAfterMs = retryAfterDeHeaders(headers, now());
-    await sleepImpl(esperaReintentoMs(intento, retryAfterMs, random));
+    const espera = esperaReintentoMs(intento, retryAfterMs, random);
+    const nIntento = intento + 1;
+    await esperarReintento(
+      espera,
+      (segundos) => opts?.onProgreso?.({ fase: 'espera', intento: nIntento, segundos }),
+      control,
+      sleepImpl,
+    );
     intento += 1;
   }
 }
