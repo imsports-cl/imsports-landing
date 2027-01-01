@@ -128,6 +128,10 @@ export async function adminGet<T = any>(
   const control = opts?.control;
   const correr = () => ejecutarGet<T>(url, token, opts);
   if (control) {
+    if (control._promesa && control._token && control._token !== token) {
+      control.cancelarPendiente();
+      try { await control._promesa; } catch { /* la sesión anterior se ignora */ }
+    }
     control._token = token;
     return pedirCargaFresca(control, correr);
   }

@@ -61,6 +61,8 @@ export default function Novedades({
   const controlCarga = useRef(crearControlCarga());
   const listaRef = useRef<HTMLHeadingElement>(null);
   const focoUsuario = useRef(false);
+  const tokenVivo = useRef(token);
+  tokenVivo.current = token;
 
   const cargar = async (origen: 'auto' | 'usuario' = 'auto', fresco = false) => {
     if (controlCarga.current.enCurso() && !fresco) {
@@ -74,11 +76,13 @@ export default function Novedades({
       {
         control: controlCarga.current,
         onProgreso: (p) => {
+          if (tokenVivo.current !== token) return;
           setProgreso(p);
           if (p.fase === 'espera' && p.vista) setCargaErr(p.vista);
         },
       },
     );
+    if (tokenVivo.current !== token) return;
     setProgreso(null);
     if (r.ok && r.data) {
       setNoticias(r.data.noticias);

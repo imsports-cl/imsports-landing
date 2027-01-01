@@ -12,6 +12,8 @@ import {
   claveSesion,
   crearLockSincrono,
   debeEnfocarTrasCarga,
+  estadoVisibleTrasCambioSesion,
+  puedeAplicarRespuesta,
   puedeMoverFocoReintento,
   textoEsperaReintento,
   verifyListoParaToken,
@@ -250,16 +252,14 @@ test('cambiar de cuenta o hacer logout no deja datos de la sesión anterior', ()
   assert.notEqual(a, b);
   assert.equal(claveSesion(null), null);
 
-  let visible = { data: 'titulares-A', mod: 'denuncias-A', pagos: 'pagos-A', novedades: 'news-A' };
-  const cambiar = (clave: string | null, anterior: string | null) => {
-    if (clave !== anterior) visible = { data: null, mod: null, pagos: null, novedades: null };
-  };
-  cambiar(b, a);
-  assert.deepEqual(visible, { data: null, mod: null, pagos: null, novedades: null });
+  const vacio = { data: null, mod: null, pagos: null, novedades: null };
+  const deA = { data: 'titulares-A', mod: 'denuncias-A', pagos: 'pagos-A', novedades: 'news-A' };
+  assert.deepEqual(estadoVisibleTrasCambioSesion(deA, a, b, vacio), vacio);
+  assert.equal(puedeAplicarRespuesta('tok-a', 'tok-b'), false);
 
-  visible = { data: 'titulares-B', mod: 'denuncias-B', pagos: 'pagos-B', novedades: 'news-B' };
-  cambiar(null, b);
-  assert.deepEqual(visible, { data: null, mod: null, pagos: null, novedades: null });
+  const deB = { data: 'titulares-B', mod: 'denuncias-B', pagos: 'pagos-B', novedades: 'news-B' };
+  assert.deepEqual(estadoVisibleTrasCambioSesion(deB, b, null, vacio), vacio);
+  assert.equal(puedeAplicarRespuesta('tok-b', null), false);
 });
 
 test('no hay GET de datos del panel antes del verify OK de ese token', () => {
@@ -269,13 +269,38 @@ test('no hay GET de datos del panel antes del verify OK de ese token', () => {
 });
 
 test('tras un reintento el foco solo se mueve si sigue en Reintentar o en el body', () => {
-  const boton = { id: 'retry' };
-  const body = { id: 'body' };
-  const campo = { id: 'titulo' };
+  const boton = { textContent: 'Reintentar' };
+  const body = { textContent: '' };
+  const campo = { textContent: 'Título de la noticia' };
   assert.equal(puedeMoverFocoReintento(boton, boton, body), true);
+  assert.equal(puedeMoverFocoReintento(boton, null, body), true);
   assert.equal(puedeMoverFocoReintento(body, boton, body), true);
   assert.equal(puedeMoverFocoReintento(null, boton, body), true);
   assert.equal(puedeMoverFocoReintento(campo, boton, body), false);
+  assert.equal(puedeMoverFocoReintento(campo, null, body), false);
+});
+
+test('un GET de otro token no reutiliza la respuesta de la sesión anterior', async () => {
+  let liberar: (() => void) | null = null;
+  const vistos: string[] = [];
+  const fetchImpl = (async (_u: string, init: RequestInit) => {
+    const auth = String((init.headers as { Authorization?: string }).Authorization || '');
+    vistos.push(auth);
+    if (auth.includes('tok-a')) await new Promise<void>((r) => { liberar = r; });
+    return new Response(JSON.stringify({ quien: auth.includes('tok-b') ? 'B' : 'A' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+  const control = crearControlCarga();
+  const deA = adminGet('/admin/api', 'tok-a', { fetchImpl, control });
+  await new Promise((r) => setTimeout(r, 15));
+  const deB = adminGet('/admin/api', 'tok-b', { fetchImpl, control });
+  liberar?.();
+  const [a, b] = await Promise.all([deA, deB]);
+  assert.equal(a.data.quien, 'A');
+  assert.equal(b.data.quien, 'B');
+  assert.deepEqual(vistos, ['Bearer tok-a', 'Bearer tok-b']);
 });
 
 test('cancelarPendiente evita la recarga extra al desmontar o cambiar de pestaña', async () => {

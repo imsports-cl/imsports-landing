@@ -99,14 +99,34 @@ export function debeEnfocarTrasCarga(origen: 'auto' | 'usuario'): boolean {
   return origen === 'usuario';
 }
 
+const TEXTO_REINTENTO = /^(Reintentar|Reintentar ahora|Reintentando…)$/;
+
 /** Tras un reintento, solo mover el foco si sigue en el botón o en el body. */
 export function puedeMoverFocoReintento(
-  activo: { id?: string } | null | undefined,
+  activo: { textContent?: string | null } | null | undefined,
   boton: unknown,
   body: unknown,
 ): boolean {
   if (activo == null || activo === body) return true;
-  return activo === boton;
+  if (boton != null && activo === boton) return true;
+  if (boton == null) {
+    const texto = typeof activo.textContent === 'string' ? activo.textContent.trim() : '';
+    if (TEXTO_REINTENTO.test(texto)) return true;
+  }
+  return false;
+}
+
+export function estadoVisibleTrasCambioSesion<T>(
+  estado: T,
+  claveAnterior: string | null,
+  claveNueva: string | null,
+  vacio: T,
+): T {
+  return claveAnterior === claveNueva ? estado : vacio;
+}
+
+export function puedeAplicarRespuesta(tokenPedido: string, tokenActual: string | null): boolean {
+  return Boolean(tokenActual) && tokenPedido === tokenActual;
 }
 
 export function claveSesion(session: { user?: { id?: string } | null; access_token?: string } | null): string | null {

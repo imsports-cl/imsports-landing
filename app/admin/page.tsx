@@ -20,6 +20,8 @@ import {
   debeEnfocarTrasCarga,
   pestanaDesdeQuery,
   pestanaNecesitaPanelPesado,
+  estadoVisibleTrasCambioSesion,
+  puedeAplicarRespuesta,
   puedeMoverFocoReintento,
   verifyListoParaToken,
   type VistaError,
@@ -143,6 +145,27 @@ export default function AdminPage() {
   const focoUsuario = useRef(false);
   const sesionClave = useRef<string | null>(null);
   const tokenActual = useRef<string | null>(null);
+  const [claveVista, setClaveVista] = useState<string | null>(null);
+  const claveAhora = claveSesion(session);
+  tokenActual.current = session?.access_token ?? null;
+  if (claveAhora !== claveVista) {
+    setClaveVista(claveAhora);
+    const vacio = estadoVisibleTrasCambioSesion(
+      { data, mod, denied, authOk, panelErr, progreso },
+      claveVista,
+      claveAhora,
+      { data: null, mod: null, denied: false, authOk: false, panelErr: null, progreso: null },
+    );
+    if (vacio.data !== data) setData(null);
+    if (vacio.mod !== mod) setMod(null);
+    if (vacio.denied !== denied) setDenied(false);
+    if (vacio.authOk !== authOk) setAuthOk(false);
+    if (vacio.panelErr !== panelErr) setPanelErr(null);
+    if (vacio.progreso !== progreso) setProgreso(null);
+    setBusy(false);
+    setOcupado(null);
+    verifyTok.current = null;
+  }
 
   useEffect(() => {
     supa.auth.getSession().then(({ data: { session } }) => { setSession(session); setReady(true); });
@@ -181,19 +204,24 @@ export default function AdminPage() {
     const r = await adminGet(urlAdmin('/admin/api/verify'), tok, {
       control: controlVerify.current,
       onProgreso: (p) => {
+        if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
         setProgreso(p);
         if (p.fase === 'espera' && p.vista) setPanelErr(p.vista);
       },
     });
+    if (!puedeAplicarRespuesta(tok, tokenActual.current)) return false;
     setProgreso(null);
-    if (tokenActual.current !== tok) return false;
     if (r.ok) {
       setDenied(false);
       setAuthOk(true);
       setPanelErr(null);
       verifyTok.current = tok;
       if (debeEnfocarTrasCarga(focoUsuario.current ? 'usuario' : 'auto')) {
-        queueMicrotask(() => tituloRef.current?.focus());
+        queueMicrotask(() => {
+          if (puedeMoverFocoReintento(document.activeElement, null, document.body)) {
+            tituloRef.current?.focus();
+          }
+        });
       }
       focoUsuario.current = false;
       return true;
@@ -212,12 +240,13 @@ export default function AdminPage() {
     const r = await adminGet<PanelData>(urlAdmin(`/admin/api?cupos=${n}`), tok, {
       control: controlPanel.current,
       onProgreso: (p) => {
+        if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
         setProgreso(p);
         if (p.fase === 'espera' && p.vista) setPanelErr(p.vista);
       },
     });
+    if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
     setProgreso(null);
-    if (tokenActual.current !== tok) return;
     if (!verifyListoParaToken(verifyTok.current, tok)) return;
     if (r.ok && r.data) {
       setData(r.data);
@@ -225,8 +254,7 @@ export default function AdminPage() {
       setDenied(false);
       if (debeEnfocarTrasCarga(focoUsuario.current ? 'usuario' : 'auto')) {
         queueMicrotask(() => {
-          const activo = document.activeElement;
-          if (puedeMoverFocoReintento(activo, null, document.body) || activo === contenidoRef.current) {
+          if (puedeMoverFocoReintento(document.activeElement, null, document.body)) {
             contenidoRef.current?.focus();
           }
         });
