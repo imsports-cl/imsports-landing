@@ -38,21 +38,31 @@ export type ControlCarga = {
 export function crearControlCarga(): ControlCarga & {
   _ocupado: boolean;
   _adelantar: (() => void) | null;
+  _cancelarEspera: (() => void) | null;
+  _cancelado: boolean;
   _promesa: Promise<CargaResult<any>> | null;
   _pendiente: (() => Promise<CargaResult<any>>) | null;
   _token: string | null;
+  _gen: number | null;
 } {
   const c = {
     _ocupado: false,
     _adelantar: null as (() => void) | null,
+    _cancelarEspera: null as (() => void) | null,
+    _cancelado: false,
     _promesa: null as Promise<CargaResult<any>> | null,
     _pendiente: null as (() => Promise<CargaResult<any>>) | null,
     _token: null as string | null,
+    _gen: null as number | null,
     adelantar() { c._adelantar?.(); },
     enCurso() { return c._ocupado; },
     cancelarPendiente() {
       c._pendiente = null;
-      c._adelantar?.();
+      c._cancelado = true;
+      const cortar = c._cancelarEspera;
+      c._cancelarEspera = null;
+      c._adelantar = null;
+      cortar?.();
     },
   };
   return c;
@@ -69,9 +79,10 @@ export async function pedirCargaFresca<T>(
   }
 
   control._ocupado = true;
+  control._cancelado = false;
   const ciclo = (async () => {
     let result = await correr();
-    while (control._pendiente) {
+    while (control._pendiente && !control._cancelado) {
       const next = control._pendiente;
       control._pendiente = null;
       result = await next();
@@ -123,16 +134,24 @@ export async function adminGet<T = any>(
     now?: () => number;
     onProgreso?: (p: ProgresoCarga) => void;
     control?: ReturnType<typeof crearControlCarga>;
+    gen?: number;
   },
 ): Promise<CargaResult<T>> {
   const control = opts?.control;
   const correr = () => ejecutarGet<T>(url, token, opts);
   if (control) {
-    if (control._promesa && control._token && control._token !== token) {
+    const gen = opts?.gen;
+    const otraSesion = Boolean(control._promesa) && (
+      (control._token != null && control._token !== token)
+      || (gen != null && control._gen != null && control._gen !== gen)
+    );
+    if (otraSesion) {
       control.cancelarPendiente();
       try { await control._promesa; } catch { /* la sesión anterior se ignora */ }
     }
+    control._cancelado = false;
     control._token = token;
+    if (gen != null) control._gen = gen;
     return pedirCargaFresca(control, correr);
   }
   return correr();
@@ -143,38 +162,51 @@ async function esperarReintento(
   onTick: (segundos: number) => void,
   control: ReturnType<typeof crearControlCarga> | undefined,
   sleepImpl?: (ms: number) => Promise<void>,
-) {
+): Promise<'listo' | 'cancelado'> {
+  if (control?._cancelado) return 'cancelado';
+
   if (sleepImpl) {
     onTick(Math.max(1, Math.ceil(ms / 1000)));
-    let adelantado = false;
+    let cancelado = false;
     await Promise.race([
       sleepImpl(ms),
       new Promise<void>((resolve) => {
         if (!control) return;
-        control._adelantar = () => { adelantado = true; resolve(); };
+        control._adelantar = () => resolve();
+        control._cancelarEspera = () => { cancelado = true; resolve(); };
       }),
     ]);
-    if (control) control._adelantar = null;
-    return adelantado;
+    if (control) {
+      control._adelantar = null;
+      control._cancelarEspera = null;
+    }
+    return cancelado || control?._cancelado ? 'cancelado' : 'listo';
   }
 
   const fin = Date.now() + ms;
-  await new Promise<void>((resolve) => {
+  const estado = await new Promise<'listo' | 'cancelado'>((resolve) => {
     let id: ReturnType<typeof setInterval> | null = null;
-    const terminar = () => {
+    const terminar = (motivo: 'listo' | 'cancelado') => {
       if (id) clearInterval(id);
-      if (control) control._adelantar = null;
-      resolve();
+      if (control) {
+        control._adelantar = null;
+        control._cancelarEspera = null;
+      }
+      resolve(motivo);
     };
     const tick = () => {
       const left = Math.max(0, Math.ceil((fin - Date.now()) / 1000));
       onTick(left);
-      if (left <= 0) terminar();
+      if (left <= 0) terminar('listo');
     };
-    if (control) control._adelantar = terminar;
+    if (control) {
+      control._adelantar = () => terminar('listo');
+      control._cancelarEspera = () => terminar('cancelado');
+    }
     tick();
     id = setInterval(tick, 250);
   });
+  return estado;
 }
 
 async function ejecutarGet<T>(
@@ -196,7 +228,9 @@ async function ejecutarGet<T>(
   const control = opts?.control;
 
   let intento = 0;
+  let ultimoFallo: CargaResult<T> | null = null;
   while (true) {
+    if (control?._cancelado && ultimoFallo) return ultimoFallo;
     opts?.onProgreso?.({ fase: 'request', intento: intento + 1, segundos: 0 });
     let status: number | null = null;
     let code: string | null = null;
@@ -224,6 +258,8 @@ async function ejecutarGet<T>(
 
     const vista = vistaErrorCliente({ status, code, headers, networkError });
     const fail: CargaResult<T> = { ok: false, status, code, vista, networkError };
+    ultimoFallo = fail;
+    if (control?._cancelado) return fail;
 
     const reintentar = debeReintentar({
       method: 'GET',
@@ -238,12 +274,13 @@ async function ejecutarGet<T>(
     const retryAfterMs = retryAfterDeHeaders(headers, now());
     const espera = esperaReintentoMs(intento, retryAfterMs, random);
     const nIntento = intento + 1;
-    await esperarReintento(
+    const esperaEstado = await esperarReintento(
       espera,
       (segundos) => opts?.onProgreso?.({ fase: 'espera', intento: nIntento, segundos, vista }),
       control,
       sleepImpl,
     );
+    if (esperaEstado === 'cancelado' || control?._cancelado) return fail;
     intento += 1;
   }
 }

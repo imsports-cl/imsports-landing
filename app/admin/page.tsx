@@ -26,6 +26,12 @@ import {
   verifyListoParaToken,
   type VistaError,
 } from '../../lib/admin/errores';
+import {
+  aplicarSiVigente,
+  puedeAplicarPedido,
+  seguirSiVigente,
+  type PedidoSesion,
+} from '../../lib/admin/sesion';
 
 const supa = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://whxufmuakpmuyiatfttr.supabase.co',
@@ -145,10 +151,12 @@ export default function AdminPage() {
   const focoUsuario = useRef(false);
   const sesionClave = useRef<string | null>(null);
   const tokenActual = useRef<string | null>(null);
+  const genSesion = useRef(0);
   const [claveVista, setClaveVista] = useState<string | null>(null);
   const claveAhora = claveSesion(session);
   tokenActual.current = session?.access_token ?? null;
   if (claveAhora !== claveVista) {
+    genSesion.current += 1;
     setClaveVista(claveAhora);
     const vacio = estadoVisibleTrasCambioSesion(
       { data, mod, denied, authOk, panelErr, progreso },
@@ -187,29 +195,64 @@ export default function AdminPage() {
     window.history.replaceState(null, '', `${u.pathname}${u.search}${u.hash}`);
   };
 
+  const sesionAhora = () => ({ token: tokenActual.current, gen: genSesion.current });
+  const pedidoVigente = (pedido: PedidoSesion) => puedeAplicarPedido(pedido, sesionAhora());
+  const pedidoDe = (tok: string, gen = genSesion.current): PedidoSesion => ({ token: tok, gen });
+
   const aplicarFallo = (vista: VistaError) => {
     if (vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); setPanelErr(null); return; }
     setDenied(false);
     setPanelErr(vista);
   };
 
+  const marcarSinAcceso = (pedido: PedidoSesion) => {
+    aplicarSiVigente(pedido, sesionAhora(), () => {
+      setDenied(true);
+      setAuthOk(false);
+    });
+  };
+
   const verificar = async (tok: string) => {
+    let pedido = pedidoDe(tok);
+    if (!pedidoVigente(pedido) || tokenActual.current !== tok) return false;
     if (controlVerify.current.enCurso()) {
-      if (controlVerify.current._token === tok) {
+      const mismaSesion =
+        controlVerify.current._token === tok &&
+        controlVerify.current._gen === pedido.gen;
+      if (mismaSesion) {
         controlVerify.current.adelantar();
         return false;
       }
-      // Otra cuenta o sesión: no descartar; re-verificar al terminar la actual.
+      // El token volvió, o cambió la generación: no reutilizar el verify anterior.
+      controlVerify.current.cancelarPendiente();
+      try { await controlVerify.current._promesa; } catch { /* la sesión anterior se ignora */ }
+      pedido = pedidoDe(tok);
+      if (!pedidoVigente(pedido) || tokenActual.current !== tok) return false;
+      if (
+        controlVerify.current.enCurso() &&
+        controlVerify.current._token === tok &&
+        controlVerify.current._gen === pedido.gen
+      ) {
+        return false;
+      }
     }
+    controlVerify.current._gen = pedido.gen;
     const r = await adminGet(urlAdmin('/admin/api/verify'), tok, {
       control: controlVerify.current,
+      gen: pedido.gen,
       onProgreso: (p) => {
-        if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
+        if (!pedidoVigente(pedido) || !puedeAplicarRespuesta(tok, tokenActual.current)) return;
         setProgreso(p);
         if (p.fase === 'espera' && p.vista) setPanelErr(p.vista);
       },
     });
-    if (!puedeAplicarRespuesta(tok, tokenActual.current)) return false;
+    if (!pedidoVigente(pedido) || !puedeAplicarRespuesta(tok, tokenActual.current)) {
+      const actual = tokenActual.current;
+      if (actual && verifyTok.current !== actual && !controlVerify.current.enCurso()) {
+        void verificar(actual);
+      }
+      return false;
+    }
     setProgreso(null);
     if (r.ok) {
       setDenied(false);
@@ -232,6 +275,7 @@ export default function AdminPage() {
   };
 
   const cargar = async (tok: string, n = cupos, fresco = false) => {
+    const pedido = pedidoDe(tok);
     if (controlPanel.current.enCurso() && !fresco) {
       controlPanel.current.adelantar();
       await controlPanel.current._promesa;
@@ -239,13 +283,14 @@ export default function AdminPage() {
     }
     const r = await adminGet<PanelData>(urlAdmin(`/admin/api?cupos=${n}`), tok, {
       control: controlPanel.current,
+      gen: pedido.gen,
       onProgreso: (p) => {
-        if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
+        if (!pedidoVigente(pedido) || !puedeAplicarRespuesta(tok, tokenActual.current)) return;
         setProgreso(p);
         if (p.fase === 'espera' && p.vista) setPanelErr(p.vista);
       },
     });
-    if (!puedeAplicarRespuesta(tok, tokenActual.current)) return;
+    if (!pedidoVigente(pedido) || !puedeAplicarRespuesta(tok, tokenActual.current)) return;
     setProgreso(null);
     if (!verifyListoParaToken(verifyTok.current, tok)) return;
     if (r.ok && r.data) {
@@ -298,7 +343,11 @@ export default function AdminPage() {
     if (!session || !authOk || !tabReady) return;
     if (!verifyListoParaToken(verifyTok.current, session.access_token)) return;
     if (!pestanaNecesitaPanelPesado(tab)) return;
-    cargar(session.access_token, cupos, true).catch(() => setPanelErr({ kind: 'temporary' }));
+    const pedido = pedidoDe(session.access_token);
+    cargar(session.access_token, cupos, true).catch(() => {
+      if (!pedidoVigente(pedido)) return;
+      setPanelErr({ kind: 'temporary' });
+    });
     return () => { controlPanel.current.cancelarPendiente(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, cupos, authOk, session?.access_token, tabReady]);
@@ -311,28 +360,34 @@ export default function AdminPage() {
   /** Cupos asegurados (agregar/quitar/restaurar) y sanciones (sancionar/quitar_sancion) */
   const mutarCupo = async (accion: string, user_id: string, hasta?: string, reason?: string) => {
     if (!session) return;
+    const pedido = pedidoDe(session.access_token);
     setBusy(true);
     try {
       await fetch('/admin/api', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${pedido.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ accion, user_id, hasta, reason }),
       });
-      await cargar(session.access_token, cupos, true);
-    } finally { setBusy(false); }
+      await seguirSiVigente(pedido, sesionAhora, async () => {
+        await cargar(pedido.token, cupos, true);
+      });
+    } finally { if (pedidoVigente(pedido)) setBusy(false); }
   };
   // 041: saldar a mano (efectivo/transferencia). El saldo por MP lo hace la conciliación.
   const saldarDeuda = async (user_id: string) => {
     if (!session || !confirm(CONFIRMACION_MARCAR_PAGADO)) return;
+    const pedido = pedidoDe(session.access_token);
     setBusy(true);
     try {
       await fetch('/admin/api/pagos', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${pedido.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ accion: 'saldar_deuda', user_id }),
       });
-      await cargar(session.access_token, cupos, true);
-    } finally { setBusy(false); }
+      await seguirSiVigente(pedido, sesionAhora, async () => {
+        await cargar(pedido.token, cupos, true);
+      });
+    } finally { if (pedidoVigente(pedido)) setBusy(false); }
   };
 
   /** El jugador avisó por fuera que no va: queda fuera y NO asegura cupo. */
@@ -344,39 +399,46 @@ export default function AdminPage() {
       `Cancelar = avisó dentro de plazo, sin sanción.`;
     // eslint-disable-next-line no-alert
     const sancionar = window.confirm(msg);
+    const pedido = pedidoDe(session.access_token);
     setBusy(true);
     try {
       await fetch('/admin/api', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${pedido.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ accion: 'bajar', user_id, match_id: data.lineup.match.id, sancionar }),
       });
-      await cargar(session.access_token, cupos, true);
-    } finally { setBusy(false); }
+      await seguirSiVigente(pedido, sesionAhora, async () => {
+        await cargar(pedido.token, cupos, true);
+      });
+    } finally { if (pedidoVigente(pedido)) setBusy(false); }
   };
 
   const reincorporar = async (user_id: string) => {
     if (!session || !data?.lineup) return;
+    const pedido = pedidoDe(session.access_token);
     setBusy(true);
     try {
       await fetch('/admin/api', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${pedido.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ accion: 'reincorporar', user_id, match_id: data.lineup.match.id }),
       });
-      await cargar(session.access_token, cupos, true);
-    } finally { setBusy(false); }
+      await seguirSiVigente(pedido, sesionAhora, async () => {
+        await cargar(pedido.token, cupos, true);
+      });
+    } finally { if (pedidoVigente(pedido)) setBusy(false); }
   };
 
   // Moderación: se carga aparte, solo al abrir la pestaña.
   const cargarModeracion = async () => {
     if (!session) return;
     const tok = session.access_token;
+    const pedido = pedidoDe(tok);
     if (!verifyListoParaToken(verifyTok.current, tok)) return;
     const r = await adminGet<ModData>(urlAdmin('/admin/api/moderacion'), tok);
-    if (tokenActual.current !== tok) return;
+    if (!pedidoVigente(pedido) || tokenActual.current !== tok) return;
     if (r.ok && r.data) { setMod(r.data); setPanelErr(null); }
-    else if (r.vista.kind === 'forbidden') { setDenied(true); setAuthOk(false); }
+    else if (r.vista.kind === 'forbidden') { marcarSinAcceso(pedido); }
     else setPanelErr(r.vista);
   };
   useEffect(() => { if (tab === 'moderacion' && authOk) cargarModeracion(); /* eslint-disable-next-line */ }, [tab, session, authOk]);
@@ -384,16 +446,19 @@ export default function AdminPage() {
   const accionMod = async (payload: Record<string, unknown>, clave: string, confirmar?: string) => {
     if (!session) return;
     if (confirmar && !window.confirm(confirmar)) return;
+    const pedido = pedidoDe(session.access_token);
     setOcupado(clave);
     try {
       const r = await fetch('/admin/api/moderacion', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${pedido.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!r.ok) { alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción'); return; }
-      await cargarModeracion();
-    } finally { setOcupado(null); }
+      await seguirSiVigente(pedido, sesionAhora, async () => {
+        if (!r.ok) { alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción'); return; }
+        await cargarModeracion();
+      });
+    } finally { if (pedidoVigente(pedido)) setOcupado(null); }
   };
 
   const loginGoogle = () =>
@@ -934,7 +999,9 @@ export default function AdminPage() {
               <Novedades
                 key={session.access_token}
                 token={session.access_token}
-                onForbidden={() => { setDenied(true); setAuthOk(false); }}
+                gen={genSesion.current}
+                sesionActual={sesionAhora}
+                onForbidden={() => marcarSinAcceso({ token: session.access_token, gen: genSesion.current })}
                 onRelogin={() => supa.auth.signOut()}
               />
             )}
@@ -943,8 +1010,10 @@ export default function AdminPage() {
               <Pagos
                 key={session.access_token}
                 token={session.access_token}
+                gen={genSesion.current}
+                sesionActual={sesionAhora}
                 email={session.user.email}
-                onForbidden={() => { setDenied(true); setAuthOk(false); }}
+                onForbidden={() => marcarSinAcceso({ token: session.access_token, gen: genSesion.current })}
                 onRelogin={() => supa.auth.signOut()}
               />
             )}
