@@ -17,6 +17,12 @@ import {
   puedeMoverFocoReintento,
   type VistaError,
 } from '../../lib/admin/errores';
+import {
+  puedeAplicarPedido,
+  seguirSiVigente,
+  type PedidoSesion,
+  type SesionActual,
+} from '../../lib/admin/sesion';
 
 const S = {
   bg: '#0A0A0A', card: '#161616', border: '#2A2A2A',
@@ -46,8 +52,14 @@ const btn = (primary = false): React.CSSProperties => ({
 const fecha = (iso: string) => new Date(iso).toLocaleString('es-CL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
 export default function Novedades({
-  token, onForbidden, onRelogin,
-}: { token: string; onForbidden?: () => void; onRelogin?: () => void }) {
+  token, gen, sesionActual, onForbidden, onRelogin,
+}: {
+  token: string;
+  gen: number;
+  sesionActual: () => SesionActual;
+  onForbidden?: () => void;
+  onRelogin?: () => void;
+}) {
   const [noticias, setNoticias] = useState<Noticia[] | null>(null);
   const [ausp, setAusp] = useState<Auspiciador[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -63,8 +75,11 @@ export default function Novedades({
   const focoUsuario = useRef(false);
   const tokenVivo = useRef(token);
   tokenVivo.current = token;
+  const pedido: PedidoSesion = { token, gen };
+  const vigente = () => puedeAplicarPedido(pedido, sesionActual()) && tokenVivo.current === token;
 
   const cargar = async (origen: 'auto' | 'usuario' = 'auto', fresco = false) => {
+    if (!vigente()) return;
     if (controlCarga.current.enCurso() && !fresco) {
       controlCarga.current.adelantar();
       await controlCarga.current._promesa;
@@ -76,13 +91,13 @@ export default function Novedades({
       {
         control: controlCarga.current,
         onProgreso: (p) => {
-          if (tokenVivo.current !== token) return;
+          if (!vigente()) return;
           setProgreso(p);
           if (p.fase === 'espera' && p.vista) setCargaErr(p.vista);
         },
       },
     );
-    if (tokenVivo.current !== token) return;
+    if (!vigente()) return;
     setProgreso(null);
     if (r.ok && r.data) {
       setNoticias(r.data.noticias);
@@ -109,6 +124,7 @@ export default function Novedades({
 
   const post = async (payload: Record<string, unknown>, clave: string, confirmar?: string) => {
     if (confirmar && !window.confirm(confirmar)) return false;
+    if (!vigente()) return false;
     setBusy(clave);
     try {
       // POST: un solo intento. news_create nunca se reintenta (manda push a todos).
@@ -117,30 +133,36 @@ export default function Novedades({
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!r.ok) {
+      const seguido = await seguirSiVigente(pedido, sesionActual, async () => {
+        if (!r.ok) {
+          if (payload.action === 'news_create') {
+            setAvisoPublicar(MSG_PUBLICAR);
+            setReintentoPublicar(true);
+            await cargar('usuario', true);
+            return false;
+          }
+          alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción');
+          return false;
+        }
+        setAvisoPublicar('');
+        setReintentoPublicar(false);
+        await cargar('usuario', true);
+        return true;
+      });
+      return seguido === true;
+    } catch {
+      const seguido = await seguirSiVigente(pedido, sesionActual, async () => {
         if (payload.action === 'news_create') {
           setAvisoPublicar(MSG_PUBLICAR);
           setReintentoPublicar(true);
           await cargar('usuario', true);
           return false;
         }
-        alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción');
+        alert('No se pudo completar la acción');
         return false;
-      }
-      setAvisoPublicar('');
-      setReintentoPublicar(false);
-      await cargar('usuario', true);
-      return true;
-    } catch {
-      if (payload.action === 'news_create') {
-        setAvisoPublicar(MSG_PUBLICAR);
-        setReintentoPublicar(true);
-        await cargar('usuario', true);
-        return false;
-      }
-      alert('No se pudo completar la acción');
-      return false;
-    } finally { setBusy(null); }
+      });
+      return seguido === true;
+    } finally { if (vigente()) setBusy(null); }
   };
 
   const publicar = async () => {

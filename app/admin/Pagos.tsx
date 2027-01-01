@@ -11,6 +11,12 @@ import { CONFIRMACION_MARCAR_PAGADO, textoFechasPendientes } from '../../lib/cie
 import { DIAS_VENTANA, horaClt } from '../../lib/mp/tiempo';
 import { adminGet, urlAdmin } from './cargar';
 import { MSG_LIMITE, MSG_RELOGIN, MSG_TEMPORAL } from '../../lib/admin/errores';
+import {
+  puedeAplicarPedido,
+  seguirSiVigente,
+  type PedidoSesion,
+  type SesionActual,
+} from '../../lib/admin/sesion';
 
 const S = {
   card: '#161616', border: '#2A2A2A', accent: '#00E676', text: '#FFFFFF', dim: '#9A9A9A', red: '#FF8A8A', warn: '#F6C453',
@@ -75,8 +81,15 @@ const MOTIVO: Record<string, string> = {
 const VIA: Record<string, string> = { alias: 'mapeo manual', email: 'correo', nombre: 'nombre' };
 
 export default function Pagos({
-  token, email, onForbidden, onRelogin,
-}: { token: string; email?: string | null; onForbidden?: () => void; onRelogin?: () => void }) {
+  token, gen, sesionActual, email, onForbidden, onRelogin,
+}: {
+  token: string;
+  gen: number;
+  sesionActual: () => SesionActual;
+  email?: string | null;
+  onForbidden?: () => void;
+  onRelogin?: () => void;
+}) {
   const [matchId, setMatchId] = useState<string>('');
   const [d, setD] = useState<Datos | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -91,7 +104,10 @@ export default function Pagos({
   // Si falla, deja los datos anteriores en pantalla y solo muestra el error.
   // Contador de requests: solo la respuesta más reciente puede actualizar el estado.
   const reqId = useRef(0);
+  const pedido: PedidoSesion = { token, gen };
+  const vigente = () => puedeAplicarPedido(pedido, sesionActual());
   const cargar = async (id = matchId) => {
+    if (!vigente()) return;
     const mio = ++reqId.current;
     setErr(null);
     try {
@@ -99,7 +115,7 @@ export default function Pagos({
         urlAdmin(`/admin/api/pagos${id ? `?match_id=${encodeURIComponent(id)}` : ''}`),
         token,
       );
-      if (mio !== reqId.current) return;
+      if (mio !== reqId.current || !vigente()) return;
       if (!r.ok || !r.data) {
         if (r.vista.kind === 'forbidden') { onForbidden?.(); return; }
         if (r.vista.kind === 'unauthenticated') {
@@ -116,7 +132,7 @@ export default function Pagos({
       setCopiado(false);
       if (!id) setMatchId(r.data.partido.id);
     } catch {
-      if (mio !== reqId.current) return;
+      if (mio !== reqId.current || !vigente()) return;
       setErr('No se pudo conectar con el servidor. Revisa tu conexión e intenta de nuevo.');
       setMensajeStale(true);
     }
@@ -128,6 +144,7 @@ export default function Pagos({
   useEffect(() => { cargar(); /* eslint-disable-next-line */ }, [token]);
 
   const post = async (payload: Record<string, unknown>, clave: string) => {
+    if (!vigente()) return null;
     setBusy(clave);
     try {
       const r = await fetch('/admin/api/pagos', {
@@ -136,10 +153,13 @@ export default function Pagos({
         body: JSON.stringify(payload),
       });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) { alert(j.error || 'No se pudo completar la acción'); return null; }
-      await cargar();
-      return j;
-    } finally { setBusy(null); }
+      const seguido = await seguirSiVigente(pedido, sesionActual, async () => {
+        if (!r.ok) { alert(j.error || 'No se pudo completar la acción'); return null; }
+        await cargar();
+        return j;
+      });
+      return seguido ?? null;
+    } finally { if (vigente()) setBusy(null); }
   };
 
   const sancionar = async (f: Fila) => {
