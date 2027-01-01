@@ -35,17 +35,20 @@ export async function GET(req: NextRequest) {
   if (lineup.error) return respuestaErrorDb(lineup.error);
 
   // Los que se bajaron (declined): no son banca ni aseguran cupo.
-  // Si members o bajados fallan, se ignora y queda la lista vacía (Titulares sigue).
+  // Si members o bajados fallan, la lista queda vacía y Titulares sigue.
   const matchId = (lineup.data as any)?.match?.id;
-  const bajados = matchId
-    ? (await service.rpc('admin_lineup_bajados', { p_match_id: matchId })).data || []
-    : [];
+  const baj = matchId
+    ? await service.rpc('admin_lineup_bajados', { p_match_id: matchId })
+    : { data: [], error: null };
+  const miembrosFallo = Boolean(miembros.error);
+  const bajadosFallo = Boolean(baj.error);
 
   return NextResponse.json({
     ...panel.data,
     sancion_hasta_pagar: sancionHastaPagarActiva(),
-    lineup: { ...(lineup.data as any), bajados },
-    miembros: miembros.data || [],
+    lineup: { ...(lineup.data as any), bajados: bajadosFallo ? [] : (baj.data || []) },
+    miembros: miembrosFallo ? [] : (miembros.data || []),
+    listas_incompletas: miembrosFallo || bajadosFallo,
   });
 }
 

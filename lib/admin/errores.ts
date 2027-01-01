@@ -91,6 +91,14 @@ export const MSG_PUBLICAR =
   'No se pudo confirmar la publicación. Revisa la lista antes de volver a publicar: si ya aparece, no la publiques de nuevo.';
 export const MSG_NOTICIAS = 'No pudimos cargar las noticias.';
 export const MSG_PUBLICAR_OTRA_VEZ = 'Ya revisé la lista, publicar igual';
+export const MSG_PUBLICAR_CONFIRMAR =
+  '¿Revisaste la lista y la noticia no aparece? Si la publicas de nuevo, podría quedar duplicada y enviar otra notificación push a todos los usuarios.';
+export const MSG_LISTA = 'No se pudo cargar esta lista.';
+
+export function debeEnfocarTrasCarga(origen: 'auto' | 'usuario'): boolean {
+  return origen === 'usuario';
+}
+
 
 export function textoEsperaReintento(segundos: number, intento: number): string {
   return `Volveremos a intentar en ${segundos} segundos (intento ${intento} de 2).`;

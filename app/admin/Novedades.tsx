@@ -6,15 +6,14 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import { adminGet, crearControlCarga, urlAdmin, type ProgresoCarga } from './cargar';
+import { AvisoCarga } from './AvisoCarga';
 import {
-  MSG_LIMITE,
   MSG_NOTICIAS,
   MSG_PUBLICAR,
+  MSG_PUBLICAR_CONFIRMAR,
   MSG_PUBLICAR_OTRA_VEZ,
-  MSG_RELOGIN,
-  MSG_TEMPORAL,
   crearLockSincrono,
-  textoEsperaReintento,
+  debeEnfocarTrasCarga,
   type VistaError,
 } from '../../lib/admin/errores';
 
@@ -60,29 +59,40 @@ export default function Novedades({
   const lockPub = useRef(crearLockSincrono());
   const controlCarga = useRef(crearControlCarga());
   const listaRef = useRef<HTMLHeadingElement>(null);
+  const focoUsuario = useRef(false);
 
-  const cargar = async () => {
-    if (controlCarga.current.enCurso()) {
+  const cargar = async (origen: 'auto' | 'usuario' = 'auto', fresco = false) => {
+    if (controlCarga.current.enCurso() && !fresco) {
       controlCarga.current.adelantar();
+      await controlCarga.current._promesa;
       return;
     }
     const r = await adminGet<{ noticias: Noticia[]; auspiciadores: Auspiciador[] }>(
       urlAdmin('/admin/api/novedades'),
       token,
-      { control: controlCarga.current, onProgreso: setProgreso },
+      {
+        control: controlCarga.current,
+        onProgreso: (p) => {
+          setProgreso(p);
+          if (p.fase === 'espera' && p.vista) setCargaErr(p.vista);
+        },
+      },
     );
     setProgreso(null);
     if (r.ok && r.data) {
       setNoticias(r.data.noticias);
       setAusp(r.data.auspiciadores);
       setCargaErr(null);
-      queueMicrotask(() => listaRef.current?.focus());
+      if (debeEnfocarTrasCarga(origen) || debeEnfocarTrasCarga(focoUsuario.current ? 'usuario' : 'auto')) {
+        queueMicrotask(() => listaRef.current?.focus());
+      }
+      focoUsuario.current = false;
       return;
     }
     if (r.vista.kind === 'forbidden') { onForbidden?.(); return; }
     setCargaErr(r.vista);
   };
-  useEffect(() => { cargar(); /* eslint-disable-next-line */ }, [token]);
+  useEffect(() => { cargar('auto'); /* eslint-disable-next-line */ }, [token]);
 
   const post = async (payload: Record<string, unknown>, clave: string, confirmar?: string) => {
     if (confirmar && !window.confirm(confirmar)) return false;
@@ -98,7 +108,7 @@ export default function Novedades({
         if (payload.action === 'news_create') {
           setAvisoPublicar(MSG_PUBLICAR);
           setReintentoPublicar(true);
-          await cargar();
+          await cargar('usuario', true);
           return false;
         }
         alert((await r.json().catch(() => ({}))).error ?? 'No se pudo completar la acción');
@@ -106,13 +116,13 @@ export default function Novedades({
       }
       setAvisoPublicar('');
       setReintentoPublicar(false);
-      await cargar();
+      await cargar('usuario', true);
       return true;
     } catch {
       if (payload.action === 'news_create') {
         setAvisoPublicar(MSG_PUBLICAR);
         setReintentoPublicar(true);
-        await cargar();
+        await cargar('usuario', true);
         return false;
       }
       alert('No se pudo completar la acción');
@@ -125,7 +135,7 @@ export default function Novedades({
     try {
       if (!n.title.trim()) { alert('Falta el título'); return; }
       const msg = reintentoPublicar
-        ? `${MSG_PUBLICAR} ¿Ya revisaste la lista y querés publicar igual?`
+        ? MSG_PUBLICAR_CONFIRMAR
         : n.notify
           ? `Se publica "${n.title}" y se manda una notificación push a todos los usuarios. ¿Continuar?`
           : `Se publica "${n.title}" sin notificación. ¿Continuar?`;
@@ -146,38 +156,17 @@ export default function Novedades({
 
   const box: React.CSSProperties = { background: S.card, border: `1px solid ${S.border}`, borderRadius: 14, padding: 18, marginBottom: 18 };
 
-  const textoCarga = cargaErr?.kind === 'rate_limited' ? MSG_LIMITE
-    : cargaErr?.kind === 'unauthenticated' ? MSG_RELOGIN
-    : MSG_TEMPORAL;
-  const ocupadoCarga = Boolean(progreso);
-
   return (
     <>
-      {cargaErr && (
-        <section role="alert" style={{ ...box, textAlign: 'center' }}>
-          <p style={{ margin: '0 0 14px' }}>{textoCarga}</p>
-          {progreso?.fase === 'espera' && (
-            <p style={{ color: S.dim, fontSize: 13, margin: '0 0 12px' }}>
-              {textoEsperaReintento(progreso.segundos, progreso.intento)}
-            </p>
-          )}
-          {cargaErr.kind === 'unauthenticated' ? (
-            <button
-              onClick={() => onRelogin?.()}
-              style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: 'pointer' }}
-            >
-              Iniciar sesión
-            </button>
-          ) : (
-            <button
-              onClick={() => cargar()}
-              disabled={progreso?.fase === 'request'}
-              style={{ background: S.accent, color: '#0A0A0A', border: 'none', borderRadius: 10, padding: '10px 18px', fontWeight: 800, cursor: progreso?.fase === 'request' ? 'default' : 'pointer', opacity: progreso?.fase === 'request' ? 0.7 : 1 }}
-            >
-              {ocupadoCarga ? 'Reintentando…' : 'Reintentar'}
-            </button>
-          )}
-        </section>
+      {(cargaErr || progreso?.fase === 'espera') && (
+        <AvisoCarga
+          vista={cargaErr || progreso?.vista || { kind: 'temporary' }}
+          box={box}
+          progreso={progreso}
+          restaurarFoco={focoUsuario.current}
+          onRetry={() => { focoUsuario.current = true; cargar('usuario'); }}
+          onRelogin={() => onRelogin?.()}
+        />
       )}
       <section style={box}>
         <h3 style={{ margin: '0 0 6px', fontSize: 16 }}>📣 Nueva noticia</h3>
@@ -205,7 +194,7 @@ export default function Novedades({
 
       <section style={box}>
         <h3 ref={listaRef} tabIndex={-1} style={{ margin: '0 0 12px', fontSize: 16 }}>Noticias publicadas {noticias ? `(${noticias.length})` : ''}</h3>
-        {cargaErr && !noticias ? <p style={{ color: S.dim }}>{MSG_NOTICIAS}</p> : !noticias ? <p style={{ color: S.dim }}>Cargando…</p> : noticias.length === 0 ? <p style={{ color: S.dim }}>Aún no hay noticias.</p> : (
+        {(cargaErr || progreso?.fase === 'espera') && !noticias ? <p style={{ color: S.dim }}>{MSG_NOTICIAS}</p> : !noticias ? <p style={{ color: S.dim }}>Cargando…</p> : noticias.length === 0 ? <p style={{ color: S.dim }}>Aún no hay noticias.</p> : (
           noticias.map((x) => (
             <div key={x.id} style={{ border: `1px solid ${S.border}`, borderRadius: 12, padding: 14, marginBottom: 10, background: '#0F0F0F', opacity: x.is_active ? 1 : 0.55 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -243,7 +232,7 @@ export default function Novedades({
 
       <section style={box}>
         <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>Auspiciadores {ausp ? `(${ausp.length})` : ''}</h3>
-        {!ausp ? <p style={{ color: S.dim }}>Cargando…</p> : ausp.length === 0 ? <p style={{ color: S.dim }}>Aún no hay auspiciadores.</p> : (
+        {(cargaErr || progreso?.fase === 'espera') && !ausp ? <p style={{ color: S.dim }}>{MSG_NOTICIAS}</p> : !ausp ? <p style={{ color: S.dim }}>Cargando…</p> : ausp.length === 0 ? <p style={{ color: S.dim }}>Aún no hay auspiciadores.</p> : (
           ausp.map((x) => (
             <div key={x.id} style={{ display: 'flex', gap: 14, alignItems: 'center', border: `1px solid ${S.border}`, borderRadius: 12, padding: 12, marginBottom: 10, background: '#0F0F0F', opacity: x.is_active ? 1 : 0.55, flexWrap: 'wrap' }}>
               {x.logo_url ? <img src={x.logo_url} alt="" style={{ width: 48, height: 48, borderRadius: 10, objectFit: 'contain', background: '#fff' }} /> : <div style={{ width: 48, height: 48, borderRadius: 10, background: S.border }} />}

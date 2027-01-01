@@ -7,8 +7,8 @@ import {
   MAX_REINTENTOS_GET,
   TOPE_RETRY_AFTER_MS,
 } from '../../lib/admin/errores';
-import { adminGet, crearControlCarga } from '../../app/admin/cargar';
-import { crearLockSincrono, textoEsperaReintento } from '../../lib/admin/errores';
+import { adminGet, crearControlCarga, pedirCargaFresca } from '../../app/admin/cargar';
+import { crearLockSincrono, debeEnfocarTrasCarga, textoEsperaReintento } from '../../lib/admin/errores';
 
 function hdrs(map: Record<string, string>) {
   return { get: (n: string) => map[n] ?? map[n.toLowerCase()] ?? null };
@@ -136,15 +136,13 @@ test('adminGet informa el intento durante la espera y no duplica requests', asyn
 
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(fetches, 1);
-  const p2 = adminGet('/admin/api/verify', 'tok', { fetchImpl, control });
+  control.adelantar();
   assert.equal(fetches, 1);
   assert.equal(control.enCurso(), true);
-  void p2;
   assert.ok(progresos.some((p) => p.fase === 'espera' && p.intento === 1));
 
   // Adelantar el reintento agendado: no abre una request paralela extra al toque,
   // pero sí dispara el siguiente intento de la misma carga.
-  control.adelantar();
   liberar?.();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(fetches, 2);
@@ -161,4 +159,94 @@ test('doble clic en Publicar: el lock sincrónico solo deja pasar uno', () => {
   assert.equal(lock.tomar(), false);
   lock.soltar();
   assert.equal(lock.tomar(), true);
+});
+
+test('desde el primer fallo la espera informa intento 1 de 2 y la vista del error', async () => {
+  const esperas: { intento: number; kind?: string }[] = [];
+  const fetchImpl = (async () => new Response(JSON.stringify({ code: 'db_timeout' }), {
+    status: 500,
+    headers: { 'Content-Type': 'application/json' },
+  })) as unknown as typeof fetch;
+
+  const r = await adminGet('/admin/api?cupos=12', 'tok', {
+    fetchImpl,
+    random: () => 0,
+    sleepImpl: async () => {},
+    onProgreso: (p) => {
+      if (p.fase === 'espera') esperas.push({ intento: p.intento, kind: p.vista?.kind });
+    },
+  });
+  assert.equal(r.ok, false);
+  assert.equal(esperas[0]?.intento, 1);
+  assert.equal(esperas[0]?.kind, 'temporary');
+  assert.equal(esperas[1]?.intento, 2);
+});
+
+test('la carga automática no mueve el foco; Reintentar o Publicar sí', () => {
+  assert.equal(debeEnfocarTrasCarga('auto'), false);
+  assert.equal(debeEnfocarTrasCarga('usuario'), true);
+});
+
+test('B1: si Novedades pide datos frescos durante la carga inicial, se relanza una sola vez al terminar', async () => {
+  let fetches = 0;
+  let liberar: (() => void) | null = null;
+  const fetchImpl = (async () => {
+    fetches += 1;
+    const n = fetches;
+    if (n === 1) await new Promise<void>((r) => { liberar = r; });
+    return new Response(JSON.stringify({ noticias: [{ id: String(n) }], auspiciadores: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+
+  const control = crearControlCarga();
+  const inicial = adminGet('/admin/api/novedades', 'tok', { fetchImpl, control });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(fetches, 1);
+  const fresco = adminGet('/admin/api/novedades', 'tok', { fetchImpl, control });
+  assert.equal(fetches, 1);
+  liberar?.();
+  const [a, b] = await Promise.all([inicial, fresco]);
+  assert.equal(fetches, 2);
+  assert.equal(a.data.noticias[0].id, '2');
+  assert.equal(b.data.noticias[0].id, '2');
+});
+
+test('B2: bajar un jugador durante la carga de Titulares pide datos frescos una sola vez', async () => {
+  let fetches = 0;
+  let liberar: (() => void) | null = null;
+  const fetchImpl = (async () => {
+    fetches += 1;
+    const n = fetches;
+    if (n === 1) await new Promise<void>((r) => { liberar = r; });
+    return new Response(JSON.stringify({ lineup: { gen: n } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as unknown as typeof fetch;
+
+  const control = crearControlCarga();
+  const carga = adminGet('/admin/api?cupos=12', 'tok', { fetchImpl, control });
+  await new Promise((r) => setTimeout(r, 15));
+  const trasBaja = adminGet('/admin/api?cupos=12', 'tok', { fetchImpl, control });
+  const otra = adminGet('/admin/api?cupos=12', 'tok', { fetchImpl, control });
+  liberar?.();
+  const results = await Promise.all([carga, trasBaja, otra]);
+  assert.equal(fetches, 2);
+  for (const r of results) assert.equal(r.data.lineup.gen, 2);
+});
+
+test('verify se vuelve a pedir si cambia el token', async () => {
+  const tokens: string[] = [];
+  const fetchImpl = (async (_u: string, init: RequestInit) => {
+    const auth = String((init.headers as any).Authorization || '');
+    tokens.push(auth);
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as unknown as typeof fetch;
+  const control = crearControlCarga();
+  await adminGet('/admin/api/verify', 'tok-a', { fetchImpl, control });
+  await adminGet('/admin/api/verify', 'tok-b', { fetchImpl, control });
+  assert.deepEqual(tokens, ['Bearer tok-a', 'Bearer tok-b']);
+  assert.equal(control._token, 'tok-b');
 });

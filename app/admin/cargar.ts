@@ -26,6 +26,7 @@ export type ProgresoCarga = {
   fase: 'request' | 'espera';
   intento: number; // 1 o 2 durante la espera del reintento
   segundos: number;
+  vista?: VistaError;
 };
 
 export type ControlCarga = {
@@ -37,15 +38,47 @@ export function crearControlCarga(): ControlCarga & {
   _ocupado: boolean;
   _adelantar: (() => void) | null;
   _promesa: Promise<CargaResult<any>> | null;
+  _pendiente: (() => Promise<CargaResult<any>>) | null;
+  _token: string | null;
 } {
   const c = {
     _ocupado: false,
     _adelantar: null as (() => void) | null,
     _promesa: null as Promise<CargaResult<any>> | null,
+    _pendiente: null as (() => Promise<CargaResult<any>>) | null,
+    _token: null as string | null,
     adelantar() { c._adelantar?.(); },
     enCurso() { return c._ocupado; },
   };
   return c;
+}
+
+/** Si hay una carga en curso, deja una sola recarga pendiente y la corre al terminar. */
+export async function pedirCargaFresca<T>(
+  control: ReturnType<typeof crearControlCarga>,
+  correr: () => Promise<CargaResult<T>>,
+): Promise<CargaResult<T>> {
+  if (control._promesa) {
+    control._pendiente = correr as () => Promise<CargaResult<any>>;
+    return control._promesa as Promise<CargaResult<T>>;
+  }
+
+  control._ocupado = true;
+  const ciclo = (async () => {
+    let result = await correr();
+    while (control._pendiente) {
+      const next = control._pendiente;
+      control._pendiente = null;
+      result = await next();
+    }
+    return result;
+  })();
+  control._promesa = ciclo.finally(() => {
+    control._ocupado = false;
+    control._promesa = null;
+    control._adelantar = null;
+  });
+  return control._promesa as Promise<CargaResult<T>>;
 }
 
 export type CargaResult<T> = {
@@ -88,22 +121,12 @@ export async function adminGet<T = any>(
   },
 ): Promise<CargaResult<T>> {
   const control = opts?.control;
-  if (control?._promesa) {
-    control.adelantar();
-    return control._promesa as Promise<CargaResult<T>>;
-  }
-
-  const correr = ejecutarGet<T>(url, token, opts);
+  const correr = () => ejecutarGet<T>(url, token, opts);
   if (control) {
-    control._ocupado = true;
-    control._promesa = correr.finally(() => {
-      control._ocupado = false;
-      control._promesa = null;
-      control._adelantar = null;
-    });
-    return control._promesa as Promise<CargaResult<T>>;
+    control._token = token;
+    return pedirCargaFresca(control, correr);
   }
-  return correr;
+  return correr();
 }
 
 async function esperarReintento(
@@ -208,7 +231,7 @@ async function ejecutarGet<T>(
     const nIntento = intento + 1;
     await esperarReintento(
       espera,
-      (segundos) => opts?.onProgreso?.({ fase: 'espera', intento: nIntento, segundos }),
+      (segundos) => opts?.onProgreso?.({ fase: 'espera', intento: nIntento, segundos, vista }),
       control,
       sleepImpl,
     );
